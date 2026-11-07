@@ -31,7 +31,9 @@ triple_accel = "0.4"
 statrs = "0.16"
 
 # System info (memory, CPU)
-sysinfo = "0.30"
+# No default "multithread" feature: it spawned a rayon pool of one thread per
+# core (192 on aglab0) just to sample this process's memory.
+sysinfo = { version = "0.30", default-features = false }
 
 # Date/time for logging
 chrono = "0.4"

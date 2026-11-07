@@ -313,8 +313,10 @@ arraysplitter -i reads.fa -o out --no-phase-sync
 For each array:
 1. The family and strand are chosen by shared 11-mers (`--template-min-score`, default 0.05). The array is
    oriented to the template strand (this replaces the A > T rule for matched arrays).
-2. Every 11-mer shared with the template votes for the template position 0 of its monomer; the cuts are the vote
-   peaks that lie on one lattice of template length.
+2. Every 11-mer shared with the template votes for the template position 0 of its monomer. Vote peaks are taken
+   strongest first; a peak next to an accepted cut (within 1.5 template lengths) must be one template length from
+   it (±15%), and a peak with no accepted cut that close starts a new stretch. The lattice phase is local, so an
+   insertion or deletion in one monomer does not lose the cuts on the far side of it.
 3. The pieces before the first cut and after the last cut are flanks (`template_left_flank` /
    `template_right_flank`). When the array's own period is a HOR (≥ 1.5 template lengths), its HOR boundaries are
    moved to the nearest cut, so HOR units also start at template position 0 (`phase_source = template_hor`).
@@ -330,13 +332,16 @@ Things to know:
   how many.
 - Templates must be at least 22 bp, so short-period repeats (telomeric TTAGGG, microsatellites) get no family in
   the default mode and stay on their own anchor (`no_template_match`). On the zebra finch panel this was 99 of 429
-  arrays, 75 of them period 6; the other 330 were phased into 33 families.
+  arrays, 75 of them period 6; the other 330 were phased into 30 families.
 - The default first pass takes one medoid leaf per array, groups them by shared 11-mers (a candidate scoring < 0.25 to every
-  family founds a new one, phased to its closest family when it scores ≥ 0.05) and writes them to
-  `<out>.templates.fasta`. Position 0 of an automatic family is its seed array's own cut, so it is arbitrary but
+  family founds a new one) and writes them to `<out>.templates.fasta`. A new family takes its strand and position 0
+  from its closest family (score ≥ 0.05), chosen among families of compatible length (0.8–1.25×) first, by the most
+  common offset of shared 11-mers. A 138-bp deletion variant therefore cannot shift the cut of full 178-bp
+  monomers. Position 0 of an automatic family is its seed array's own cut, so it is arbitrary but
   shared. To compare runs or datasets, cut them all with the same `--templates` file; rerunning with the written
-  file reproduces the default output byte for byte. The first pass doubles the run time (zebra finch panel:
-  5.2 → 10.1 min); `--no-phase-sync` skips it.
+  file reproduces the default output byte for byte. The first pass keeps each array's own decomposition, so the
+  second pass does not recompute it; on the zebra finch panel the default run takes 1.3× the `--no-phase-sync`
+  time (46.6 vs 36.2 s on 4 threads).
 - If no array yields a usable unit, the run continues with own anchors, every array is marked `no_template_match`
   and the log says so.
 

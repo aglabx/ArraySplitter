@@ -324,15 +324,13 @@ pub fn compute_submonomer_metrics(base_monomers: &mut Vec<BaseMonomer>) {
         }
     }
 
-    // Compute ed_prev and ed_next between adjacent monomers (globally, not per group)
+    // Compute ed_prev and ed_next between adjacent monomers (globally, not per
+    // group). ed_next[i] and ed_prev[i + 1] are the same pair: computed once.
     let n = base_monomers.len();
-    for i in 0..n {
-        if i > 0 {
-            base_monomers[i].ed_prev = edit_distance(&base_monomers[i - 1].sequence, &base_monomers[i].sequence);
-        }
-        if i + 1 < n {
-            base_monomers[i].ed_next = edit_distance(&base_monomers[i].sequence, &base_monomers[i + 1].sequence);
-        }
+    for i in 0..n.saturating_sub(1) {
+        let d = edit_distance(&base_monomers[i].sequence, &base_monomers[i + 1].sequence);
+        base_monomers[i].ed_next = d;
+        base_monomers[i + 1].ed_prev = d;
     }
 }
 

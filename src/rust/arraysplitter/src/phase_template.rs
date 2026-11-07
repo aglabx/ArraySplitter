@@ -45,8 +45,8 @@ pub const DEFAULT_FAMILY_SCORE: f64 = 0.25;
 /// A cut needs at least this many votes (within +/-2 bp) to be accepted.
 const MIN_CUT_VOTES: u32 = 3;
 
-/// A weaker cut is accepted only if its distance to the nearest accepted cut
-/// is a whole number of template lengths, within this fraction of the length.
+/// A cut next to an accepted cut (within 1.5 template lengths) must be one
+/// template length from it, within this fraction of the length.
 const LATTICE_TOLERANCE: f64 = 0.15;
 
 fn encode(b: u8) -> Option<u32> {
@@ -172,9 +172,12 @@ impl PhaseTemplate {
     ///
     /// Every k-mer of `seq` found in the template at position `t` votes for
     /// the nearest cut: `i - t` when it sits in the first half of the
-    /// template, `i + L - t` otherwise. Votes are summed over +/-2 bp, peaks
-    /// are taken strongest first, and a peak is kept only if it is at least
-    /// L/2 from every kept peak and on the L-lattice of the nearest kept peak.
+    /// template, `i + L - t` otherwise. Votes are summed over +/-2 bp and
+    /// peaks are taken strongest first. A peak is kept if it is at least L/2
+    /// from every kept peak and either one template length (+/-15%) from a
+    /// kept peak within 1.5 L, or, with no kept peak that close, at least a
+    /// quarter of the median peak height (it starts a new stretch: the
+    /// lattice phase is local, an indel shifts it).
     pub fn phase_cuts(&self, seq: &[u8]) -> Vec<usize> {
         let n = seq.len();
         let l = self.len();
@@ -212,35 +215,59 @@ impl PhaseTemplate {
                 .then(a.cmp(&b))
         });
 
+        // A peak is checked against its accepted neighbours only within 1.5
+        // template lengths: phase is local, because an indel shifts the
+        // lattice for the rest of the array. A peak with no accepted
+        // neighbour that close starts a new stretch if it is strong enough.
+        // Rejected peaks are revisited while new neighbours keep appearing.
         let half = l / 2;
+        let reach = l * 3 / 2;
         let tol = (l as f64 * LATTICE_TOLERANCE).round() as usize;
+        let start_votes = {
+            let mut maxima: Vec<u32> = candidates
+                .iter()
+                .filter(|&&c| {
+                    let left = if c > 0 { smoothed[c - 1] } else { 0 };
+                    let right = if c < n { smoothed[c + 1] } else { 0 };
+                    smoothed[c] >= left && smoothed[c] >= right
+                })
+                .map(|&c| smoothed[c])
+                .collect();
+            maxima.sort_unstable();
+            let median = maxima.get(maxima.len() / 2).copied().unwrap_or(0);
+            MIN_CUT_VOTES.max(median / 4)
+        };
+
         let mut kept: BTreeSet<usize> = BTreeSet::new();
-        for c in candidates {
-            let prev = kept.range(..=c).next_back().copied();
-            let next = kept.range(c..).next().copied();
-            let nearest = match (prev, next) {
-                (Some(p), Some(q)) => {
-                    if c - p <= q - c {
-                        c - p
-                    } else {
-                        q - c
-                    }
+        let mut pending = candidates;
+        loop {
+            let mut rejected = Vec::with_capacity(pending.len());
+            let mut changed = false;
+            for c in pending {
+                let lo = c.saturating_sub(reach);
+                let near: Vec<usize> = kept.range(lo..=c + reach).copied().collect();
+                if near.iter().any(|&k| (k as isize - c as isize).unsigned_abs() < half) {
+                    continue; // too close to an accepted cut: never a cut
                 }
-                (Some(p), None) => c - p,
-                (None, Some(q)) => q - c,
-                (None, None) => {
+                let accept = if near.is_empty() {
+                    smoothed[c] >= start_votes
+                } else {
+                    near.iter().any(|&k| {
+                        let d = (k as isize - c as isize).unsigned_abs();
+                        (d as isize - l as isize).unsigned_abs() <= tol
+                    })
+                };
+                if accept {
                     kept.insert(c);
-                    continue;
+                    changed = true;
+                } else {
+                    rejected.push(c);
                 }
-            };
-            if nearest < half {
-                continue;
             }
-            let steps = ((nearest as f64) / (l as f64)).round().max(1.0) as usize;
-            let off = (nearest as isize - (steps * l) as isize).unsigned_abs();
-            if off <= tol {
-                kept.insert(c);
+            if !changed || rejected.is_empty() {
+                break;
             }
+            pending = rejected;
         }
         kept.into_iter().collect()
     }
@@ -318,6 +345,11 @@ impl TemplateSet {
     /// the lower template index, then to the forward strand. `None` when no
     /// k-mer is shared with any template.
     pub fn assign(&self, seq: &str) -> Option<TemplateMatch> {
+        self.assign_where(seq, |_| true)
+    }
+
+    /// As [`assign`](Self::assign), among the templates for which `keep` is true.
+    pub fn assign_where<F: Fn(&PhaseTemplate) -> bool>(&self, seq: &str, keep: F) -> Option<TemplateMatch> {
         let t = self.templates.len();
         if t == 0 {
             return None;
@@ -345,6 +377,9 @@ impl TemplateSet {
 
         let mut best: Option<(u32, usize, bool)> = None;
         for ti in 0..t {
+            if !keep(&self.templates[ti]) {
+                continue;
+            }
             for (h, reverse) in [(fwd[ti], false), (rev[ti], true)] {
                 if h == 0 {
                     continue;
@@ -508,6 +543,28 @@ pub fn layout_from_template(
     }
 }
 
+/// Rotation that puts `parent` position 0 at position 0 of `cand` (a
+/// circular unit on the parent's strand): the most common cyclic offset
+/// `(pos_cand - pos_parent) mod len(cand)` over shared unique 11-mers (ties:
+/// smallest offset). Works with a handful of shared k-mers. `None` when no
+/// k-mer is shared or `cand` cannot be indexed.
+fn rotation_to_parent(cand: &str, parent: &PhaseTemplate) -> Option<usize> {
+    let c = PhaseTemplate::new("cand", cand, "").ok()?;
+    let l = c.len();
+    let mut votes = vec![0u32; l];
+    for (code, &pc) in &c.kmer_pos {
+        if let Some(&pp) = parent.kmer_pos.get(code) {
+            votes[(pc as usize + l - (pp as usize % l)) % l] += 1;
+        }
+    }
+    let (best, &n) = votes.iter().enumerate().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(&a.0)))?;
+    if n == 0 {
+        None
+    } else {
+        Some(best)
+    }
+}
+
 /// One candidate unit per array for automatic template building.
 #[derive(Debug, Clone)]
 pub struct TemplateCandidate {
@@ -522,12 +579,13 @@ pub struct TemplateCandidate {
 /// Build family templates from per-array candidates.
 ///
 /// Candidates are taken by decreasing support (ties by array id), so the
-/// result does not depend on input or thread order. A candidate joins the
-/// best existing family when its score reaches `family_score` and its length
-/// is within 0.8-1.25x of that template. Otherwise it founds a family; if it
-/// still matches an existing family at `min_score` or more, it is oriented
-/// and rotated to that family's position 0 first, so related families share
-/// one coordinate system.
+/// result does not depend on input or thread order. Only templates within
+/// 0.8-1.25x of the candidate's length are considered first: the candidate
+/// joins the best of them when its score reaches `family_score`. Otherwise
+/// it founds a family; if it matches an existing family at `min_score` or
+/// more (a compatible-length one if any, else any), it is oriented to that
+/// family's strand and rotated to its position 0 by shared 11-mer offsets,
+/// so related families share one coordinate system.
 pub fn build_templates(
     mut candidates: Vec<TemplateCandidate>,
     min_score: f64,
@@ -542,30 +600,30 @@ pub fn build_templates(
         let mut circ = cand.seq.clone();
         circ.push_str(&cand.seq[..TEMPLATE_K - 1]);
 
-        let m = set.assign(&circ);
-        let (seq, parent) = match m {
-            Some(m) if m.score >= family_score && {
-                let tl = set.templates[m.template_idx].len();
-                l * 5 >= tl * 4 && l * 4 <= tl * 5
-            } =>
-            {
-                continue;
-            }
-            Some(m) if m.score >= min_score => {
+        // Join or take phase only from templates of compatible length: a
+        // 138-bp deletion variant shares most k-mers with a full 178-bp
+        // monomer, but its lattice would shift the full monomer's cut.
+        let compatible = |t: &PhaseTemplate| l * 5 >= t.len() * 4 && l * 4 <= t.len() * 5;
+        let m_compat = set.assign_where(&circ, compatible);
+        if m_compat.map_or(false, |m| m.score >= family_score) {
+            continue;
+        }
+        let parent_match = m_compat
+            .filter(|m| m.score >= min_score)
+            .or_else(|| set.assign(&circ).filter(|m| m.score >= min_score));
+        let (seq, parent) = match parent_match {
+            Some(m) => {
                 let parent = &set.templates[m.template_idx];
                 let oriented = if m.reverse { get_revcomp(&cand.seq) } else { cand.seq.clone() };
-                let tripled = oriented.repeat(3);
-                let cuts = parent.phase_cuts(tripled.as_bytes());
-                // Take the cut nearest the middle copy's start.
-                let shift = cuts
-                    .iter()
-                    .min_by_key(|&&c| (c as isize - l as isize).unsigned_abs())
-                    .map(|&c| c % l)
-                    .unwrap_or(0);
-                let rotated = format!("{}{}", &oriented[shift..], &oriented[..shift]);
-                (rotated, Some(parent.id.clone()))
+                match rotation_to_parent(&oriented, parent) {
+                    Some(shift) => (
+                        format!("{}{}", &oriented[shift..], &oriented[..shift]),
+                        Some(parent.id.clone()),
+                    ),
+                    None => (cand.seq.clone(), None),
+                }
             }
-            _ => (cand.seq.clone(), None),
+            None => (cand.seq.clone(), None),
         };
 
         let id = format!("fam{}", set.len() + 1);
@@ -648,6 +706,33 @@ mod tests {
         let t = PhaseTemplate::new("t", &rotated, "").unwrap();
         let cuts = t.phase_cuts(array.as_bytes());
         assert_eq!(cuts, vec![40, 218, 396, 574, 752, 930]);
+    }
+
+    #[test]
+    fn phase_cuts_follow_a_phase_shift_after_a_deletion() {
+        // 10 monomers, one monomer missing its first 60 bp, 10 monomers.
+        // Votes after the deletion sit 60 bp off the first lattice; both
+        // stretches must still be cut at every template position 0.
+        let mono = random_seq(191, 61);
+        let array = format!("{}{}{}", mono.repeat(10), &mono[60..], mono.repeat(10));
+        let t = PhaseTemplate::new("t", &mono, "").unwrap();
+        let cuts = t.phase_cuts(array.as_bytes());
+        let mut expected: Vec<usize> = (0..=10).map(|i| i * 191).collect();
+        expected.extend((0..=10).map(|i| 1910 + 131 + i * 191));
+        assert_eq!(cuts, expected);
+    }
+
+    #[test]
+    fn phase_cuts_follow_a_phase_shift_after_an_insertion() {
+        let mono = random_seq(191, 62);
+        let ins = random_seq(60, 63);
+        // Insertion in the middle of monomer 10.
+        let array = format!("{}{}{}{}{}", mono.repeat(9), &mono[..100], ins, &mono[100..], mono.repeat(9));
+        let t = PhaseTemplate::new("t", &mono, "").unwrap();
+        let cuts = t.phase_cuts(array.as_bytes());
+        let mut expected: Vec<usize> = (0..=9).map(|i| i * 191).collect();
+        expected.extend((1..=10).map(|i| 9 * 191 + 251 + (i - 1) * 191));
+        assert_eq!(cuts, expected);
     }
 
     #[test]
@@ -735,6 +820,51 @@ mod tests {
         let lay = layout_from_template(&other, &[other.clone()], 1000, &t);
         assert_eq!(lay.sources, vec!["template_flank_no_cut"]);
         assert!(lay.leaves.is_empty());
+    }
+
+    #[test]
+    fn build_templates_takes_phase_from_a_parent_of_compatible_length() {
+        // V: full 178-bp monomer. M: V with a substitution every 14 bp
+        // (score ~0.2 against V: related, but founds its own family).
+        // D: V with a 40-bp deletion (138 bp), so it shares most k-mers with V.
+        // V must take its phase from M (same length), not from D, whose
+        // 138-bp lattice would shift V's cut.
+        let v = random_seq(178, 71);
+        let mut m: Vec<u8> = v.clone().into_bytes();
+        for i in (5..178).step_by(14) {
+            m[i] = if m[i] == b'A' { b'C' } else { b'A' };
+        }
+        let m = String::from_utf8(m).unwrap();
+        let d = format!("{}{}", &v[..70], &v[110..]);
+        let mk = |id: &str, s: &str, support| TemplateCandidate { array_id: id.to_string(), seq: s.to_string(), support };
+        let set = build_templates(
+            vec![mk("m", &m, 100), mk("d", &d, 50), mk("v", &v, 30)],
+            DEFAULT_MIN_TEMPLATE_SCORE,
+            DEFAULT_FAMILY_SCORE,
+        )
+        .unwrap();
+        let ids: Vec<(String, String)> = set.templates.iter().map(|t| (t.id.clone(), t.description.clone())).collect();
+        assert_eq!(set.len(), 3, "{:?}", ids);
+        let fam_v = set.templates.iter().find(|t| t.description.contains("seed=v")).unwrap();
+        assert!(fam_v.description.contains("phase_from=fam1"), "{:?}", ids);
+        assert_eq!(fam_v.seq, v, "V must keep M's position 0 (no rotation)");
+    }
+
+    #[test]
+    fn inherited_phase_survives_few_shared_kmers() {
+        // A rotated, reverse-complemented variant sharing only a handful of
+        // 11-mers with the parent is still rotated exactly to its phase.
+        let mono = random_seq(178, 81);
+        let mut far: Vec<u8> = mono.clone().into_bytes();
+        for i in (2..178).step_by(13) {
+            far[i] = if far[i] == b'G' { b'T' } else { b'G' };
+        }
+        let far = String::from_utf8(far).unwrap();
+        let far_rot = get_revcomp(&format!("{}{}", &far[77..], &far[..77]));
+        let mk = |id: &str, s: &str, support| TemplateCandidate { array_id: id.to_string(), seq: s.to_string(), support };
+        let set = build_templates(vec![mk("a", &mono, 10), mk("b", &far_rot, 5)], DEFAULT_MIN_TEMPLATE_SCORE, DEFAULT_FAMILY_SCORE).unwrap();
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.templates[1].seq, far);
     }
 
     #[test]

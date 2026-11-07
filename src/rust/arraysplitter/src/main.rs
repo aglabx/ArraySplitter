@@ -259,6 +259,8 @@ struct PhaseConfig {
 
 /// Input record for workers
 struct InputRecord {
+    /// 0-based position in the input file (keys the pass-1 cache).
+    index: usize,
     id: String,
     sequence: String,
 }
@@ -305,6 +307,150 @@ struct OutputRecord {
     template_score: Option<f64>,
 }
 
+/// Own-anchor decomposition: (pieces, cut_sequence, period, autocorr_period,
+/// autocorr_value, piece sources).
+type OwnTuple = (Vec<String>, String, usize, Option<usize>, Option<f64>, Vec<String>);
+
+/// The array's own decomposition (no templates) on the strand it is given.
+fn own_decompose(
+    working_array: &str,
+    predefined_cuts: &Option<Vec<String>>,
+    depth: usize,
+    verbose: bool,
+    method: &str,
+    max_period: usize,
+    autocorr_params: &AutocorrParams,
+) -> OwnTuple {
+    match method {
+        "autocorr" => {
+            let result = decompose_array_autocorr(&working_array, verbose, max_period, autocorr_params);
+            // No heuristics for autocorr method (it handles its own splitting)
+            (
+                result.monomers,
+                result.cut_sequence,
+                result.period,
+                result.autocorr_period,
+                result.autocorr_value,
+                result.monomer_sources,
+            )
+        }
+        _ => {
+            // Classic method
+            let effective_depth = if working_array.len() > 100_000 {
+                depth.min(30)
+            } else if working_array.len() > 50_000 {
+                depth.min(50)
+            } else {
+                depth
+            };
+
+            let result = if let Some(cuts) = predefined_cuts {
+                decompose_array_with_cuts(&working_array, cuts, verbose)
+            } else {
+                decompose_array(&working_array, effective_depth, None, verbose)
+            };
+
+            let decomposition = apply_all_heuristics(
+                &result.monomers,
+                &result.cut_sequence,
+                &result.alternative_anchors,
+                verbose,
+            );
+            (
+                decomposition,
+                result.cut_sequence,
+                result.period,
+                None,
+                None,
+                Vec::new(),
+            )
+        }
+    }
+}
+
+/// Piece-source labels seen so far; `OwnDecomp` stores an index per piece.
+static SOURCE_LABELS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Own decomposition kept from the `--phase-sync` first pass so the second
+/// pass does not recompute it: piece ends, source codes and the scalars.
+struct OwnDecomp {
+    /// Strand it was computed on, relative to the input (true = reverse complement).
+    reversed: bool,
+    array_len: usize,
+    ends: Vec<u32>,
+    sources: Vec<u16>,
+    cut_sequence: String,
+    period: usize,
+    autocorr_period: Option<usize>,
+    autocorr_value: Option<f64>,
+}
+
+impl OwnDecomp {
+    /// `None` when the pieces do not tile `working` (then pass 2 recomputes).
+    fn capture(own: &OwnTuple, working: &str, reversed: bool) -> Option<Self> {
+        let (pieces, cut, period, ac_p, ac_v, sources) = own;
+        if pieces.iter().map(|p| p.len()).sum::<usize>() != working.len() || pieces.concat() != working {
+            return None;
+        }
+        let mut ends = Vec::with_capacity(pieces.len());
+        let mut acc = 0usize;
+        for p in pieces {
+            acc += p.len();
+            ends.push(acc as u32);
+        }
+        let codes = {
+            let mut table = SOURCE_LABELS.lock().unwrap();
+            sources
+                .iter()
+                .map(|s| match table.iter().position(|t| t == s) {
+                    Some(i) => i as u16,
+                    None => {
+                        table.push(s.clone());
+                        (table.len() - 1) as u16
+                    }
+                })
+                .collect()
+        };
+        Some(Self {
+            reversed,
+            array_len: working.len(),
+            ends,
+            sources: codes,
+            cut_sequence: cut.clone(),
+            period: *period,
+            autocorr_period: *ac_p,
+            autocorr_value: *ac_v,
+        })
+    }
+
+    /// Pieces on `working` (the same array, on strand `reversed`). Pieces
+    /// computed on the other strand are mapped through the reverse complement.
+    fn restore(&self, working: &str, reversed: bool) -> OwnTuple {
+        assert_eq!(
+            working.len(),
+            self.array_len,
+            "input changed between the two passes (array length {} in pass 1, {} now)",
+            self.array_len,
+            working.len()
+        );
+        let table = SOURCE_LABELS.lock().unwrap();
+        let mut bounds: Vec<(usize, usize)> = Vec::with_capacity(self.ends.len());
+        let mut start = 0usize;
+        for &e in &self.ends {
+            bounds.push((start, e as usize));
+            start = e as usize;
+        }
+        let mut sources: Vec<String> = self.sources.iter().map(|&c| table[c as usize].clone()).collect();
+        if reversed != self.reversed {
+            let n = working.len();
+            bounds = bounds.into_iter().rev().map(|(s, e)| (n - e, n - s)).collect();
+            sources.reverse();
+        }
+        let pieces = bounds.iter().map(|&(s, e)| working[s..e].to_string()).collect();
+        (pieces, self.cut_sequence.clone(), self.period, self.autocorr_period, self.autocorr_value, sources)
+    }
+}
+
 /// Process a single array
 fn process_array(
     id: &str,
@@ -316,6 +462,8 @@ fn process_array(
     max_period: usize,
     autocorr_params: &AutocorrParams,
     phase: Option<&PhaseConfig>,
+    cached: Option<&OwnDecomp>,
+    candidate_only: bool,
 ) -> OutputRecord {
     let array_len = array.len();
 
@@ -324,6 +472,7 @@ fn process_array(
 
     // With templates, the family template decides the strand; otherwise the
     // composition rule (A > T, then C > G) does.
+    let canonical_reversed = !is_canonical_orientation(&array_upper);
     let template_match = phase.and_then(|p| p.templates.assign(&array_upper));
     let matched = match (phase, template_match) {
         (Some(p), Some(m)) if m.score >= p.min_score => Some((p, m)),
@@ -334,61 +483,34 @@ fn process_array(
             if m.reverse { (get_revcomp(&array_upper), true) } else { (array_upper, false) }
         }
         None => {
-            if is_canonical_orientation(&array_upper) {
-                (array_upper, false)
-            } else {
+            if canonical_reversed {
                 (get_revcomp(&array_upper), true)
+            } else {
+                (array_upper, false)
             }
         }
     };
 
     let mut template_leaves: Option<Vec<arraysplitter_rs::PhasedLeaf>> = None;
-    let (mut decomposition, mut cut_sequence, mut period, autocorr_period, autocorr_value, mut monomer_sources) =
-        match method {
-            "autocorr" => {
-                let result = decompose_array_autocorr(&working_array, verbose, max_period, autocorr_params);
-                // No heuristics for autocorr method (it handles its own splitting)
-                (
-                    result.monomers,
-                    result.cut_sequence,
-                    result.period,
-                    result.autocorr_period,
-                    result.autocorr_value,
-                    result.monomer_sources,
-                )
+    // The own decomposition is always computed on the canonical strand and
+    // mapped to the template strand when that differs, so it is the same
+    // whether it comes from the pass-1 cache or is computed here (--templates).
+    let own = match cached {
+        Some(c) => c.restore(&working_array, was_reversed),
+        None if canonical_reversed == was_reversed => {
+            own_decompose(&working_array, predefined_cuts, depth, verbose, method, max_period, autocorr_params)
+        }
+        None => {
+            let canonical = get_revcomp(&working_array);
+            let t = own_decompose(&canonical, predefined_cuts, depth, verbose, method, max_period, autocorr_params);
+            match OwnDecomp::capture(&t, &canonical, canonical_reversed) {
+                Some(c) => c.restore(&working_array, was_reversed),
+                // Pieces that do not tile cannot be mapped: cut this strand itself.
+                None => own_decompose(&working_array, predefined_cuts, depth, verbose, method, max_period, autocorr_params),
             }
-            _ => {
-                // Classic method
-                let effective_depth = if working_array.len() > 100_000 {
-                    depth.min(30)
-                } else if working_array.len() > 50_000 {
-                    depth.min(50)
-                } else {
-                    depth
-                };
-
-                let result = if let Some(cuts) = predefined_cuts {
-                    decompose_array_with_cuts(&working_array, cuts, verbose)
-                } else {
-                    decompose_array(&working_array, effective_depth, None, verbose)
-                };
-
-                let decomposition = apply_all_heuristics(
-                    &result.monomers,
-                    &result.cut_sequence,
-                    &result.alternative_anchors,
-                    verbose,
-                );
-                (
-                    decomposition,
-                    result.cut_sequence,
-                    result.period,
-                    None,
-                    None,
-                    Vec::new(),
-                )
-            }
-        };
+        }
+    };
+    let (mut decomposition, mut cut_sequence, mut period, autocorr_period, autocorr_value, mut monomer_sources) = own;
 
     // --- Family template: re-cut at template position 0 ---
     let (family_id, phase_source, template_score) = match (phase, matched, template_match) {
@@ -471,6 +593,7 @@ fn process_array(
     let mut ed_nexts: Vec<Option<usize>> = vec![None; decomposition.len()];
 
     for (i, monomer) in decomposition.iter().enumerate() {
+        if candidate_only { break; } // pass 1 needs only the leaves
         if piece_types[i] != "monomer" { continue; }
 
         if let Some(tmpl) = template_monomer {
@@ -480,11 +603,11 @@ fn process_array(
                 ed_tmpls[i] = edit_distance(tmpl, monomer);
             }
         }
-        if i > 0 && piece_types[i - 1] == "monomer" {
-            ed_prevs[i] = edit_distance(&decomposition[i - 1], monomer);
-        }
+        // ed_next[i] and ed_prev[i + 1] are the same pair: computed once.
         if i + 1 < decomposition.len() && piece_types[i + 1] == "monomer" {
-            ed_nexts[i] = edit_distance(monomer, &decomposition[i + 1]);
+            let d = edit_distance(monomer, &decomposition[i + 1]);
+            ed_nexts[i] = d;
+            ed_prevs[i + 1] = d;
         }
     }
 
@@ -533,7 +656,7 @@ fn process_array(
         .map(|(_, m)| m.as_str())
         .collect();
 
-    let (consensus_seq, iupac_str, quality_str) = if consensus_monomers.len() >= 2 {
+    let (consensus_seq, iupac_str, quality_str) = if consensus_monomers.len() >= 2 && !candidate_only {
         compute_consensus(&consensus_monomers)
     } else {
         (String::new(), String::new(), String::new())
@@ -675,8 +798,10 @@ fn template_candidate(rec: &OutputRecord) -> Option<TemplateCandidate> {
     })
 }
 
-/// `--phase-sync` pass 1: decompose every array with its own anchor and keep
-/// one candidate unit per array. Returns (candidates, arrays read).
+/// Phase sync pass 1: decompose every array with its own anchor, keep one
+/// candidate unit per array and the decomposition itself (indexed by record
+/// position) so pass 2 does not recompute it. Returns (candidates, cache,
+/// arrays read).
 fn collect_template_candidates(
     input_path: &str,
     num_workers: usize,
@@ -685,9 +810,10 @@ fn collect_template_candidates(
     method: &str,
     max_period: usize,
     params: &AutocorrParams,
-) -> (Vec<TemplateCandidate>, usize) {
+) -> (Vec<TemplateCandidate>, Vec<Option<OwnDecomp>>, usize) {
     let (input_tx, input_rx) = mpsc::sync_channel::<Option<InputRecord>>(num_workers * 2);
-    let (cand_tx, cand_rx) = mpsc::sync_channel::<Option<Option<TemplateCandidate>>>(num_workers * 2);
+    type Pass1 = (usize, Option<TemplateCandidate>, Option<OwnDecomp>);
+    let (cand_tx, cand_rx) = mpsc::sync_channel::<Option<Pass1>>(num_workers * 2);
     let total_count = Arc::new(AtomicUsize::new(0));
     let total_bp = Arc::new(AtomicU64::new(0));
 
@@ -712,10 +838,16 @@ fn collect_template_candidates(
             };
             match record {
                 Ok(Some(input)) => {
+                    let upper = input.sequence.to_uppercase();
+                    let reversed = !is_canonical_orientation(&upper);
+                    let working = if reversed { get_revcomp(&upper) } else { upper };
+                    let own = own_decompose(&working, &cuts, depth, false, &method, max_period, &params);
+                    let cache = OwnDecomp::capture(&own, &working, reversed);
                     let rec = process_array(
                         &input.id, &input.sequence, &cuts, depth, false, &method, max_period, &params, None,
+                        cache.as_ref(), true,
                     );
-                    tx.send(Some(template_candidate(&rec))).expect("Failed to send candidate");
+                    tx.send(Some((input.index, template_candidate(&rec), cache))).expect("Failed to send candidate");
                 }
                 Ok(None) | Err(_) => {
                     tx.send(None).expect("Failed to send termination");
@@ -727,12 +859,17 @@ fn collect_template_candidates(
     drop(cand_tx);
 
     let mut candidates = Vec::new();
+    let mut cache: Vec<Option<OwnDecomp>> = Vec::new();
     let mut seen = 0usize;
     let mut finished = 0usize;
     while finished < num_workers {
         match cand_rx.recv() {
-            Ok(Some(c)) => {
+            Ok(Some((index, c, own))) => {
                 seen += 1;
+                if cache.len() <= index {
+                    cache.resize_with(index + 1, || None);
+                }
+                cache[index] = own;
                 if seen % 100 == 0 {
                     eprint!("\r{} - arraysplitter - INFO - Phase sync pass 1: {} arrays", timestamp(), seen);
                 }
@@ -749,7 +886,7 @@ fn collect_template_candidates(
     for w in workers {
         w.join().expect("Worker thread panicked");
     }
-    (candidates, seen)
+    (candidates, cache, seen)
 }
 
 /// Write templates as 2-line FASTA (`>id description` / sequence).
@@ -787,6 +924,7 @@ fn reader_thread(
             if !current_id.is_empty() && !current_seq.is_empty() {
                 bp += current_seq.len() as u64;
                 tx.send(Some(InputRecord {
+                    index: count,
                     id: current_id.clone(),
                     sequence: current_seq.clone(),
                 })).expect("Failed to send record");
@@ -807,6 +945,7 @@ fn reader_thread(
     if !current_id.is_empty() && !current_seq.is_empty() {
         bp += current_seq.len() as u64;
         tx.send(Some(InputRecord {
+            index: count,
             id: current_id,
             sequence: current_seq,
         })).expect("Failed to send last record");
@@ -1749,9 +1888,9 @@ fn main() {
         let pid = Pid::from_u32(std::process::id());
 
         // Initial refresh to set baseline for cpu_usage()
-        sys.refresh_processes_specifics(
-            ProcessRefreshKind::new().with_memory().with_cpu()
-        );
+        // Only this process: refreshing every process on a busy many-core
+        // host cost several cores of system time (2255 processes on aglab0).
+        sys.refresh_process_specifics(pid, ProcessRefreshKind::new().with_memory().with_cpu());
         // Short baseline pause, responsive to early shutdown
         for _ in 0..4 {
             if !monitor_flag.load(Ordering::Relaxed) {
@@ -1761,9 +1900,7 @@ fn main() {
         }
 
         while monitor_flag.load(Ordering::Relaxed) {
-            sys.refresh_processes_specifics(
-                ProcessRefreshKind::new().with_memory().with_cpu()
-            );
+            sys.refresh_process_specifics(pid, ProcessRefreshKind::new().with_memory().with_cpu());
 
             if let Some(process) = sys.process(pid) {
                 let mem_kb = process.memory() / 1024;
@@ -1815,6 +1952,8 @@ fn main() {
         eprintln!("Error: --template-min-score must be in (0, 1], got {}", args.template_min_score);
         std::process::exit(2);
     }
+    // Pass-1 decompositions by record index (phase sync only).
+    let mut own_cache: Arc<Vec<Option<OwnDecomp>>> = Arc::new(Vec::new());
     let phase_config: Option<Arc<PhaseConfig>> = if let Some(path) = &args.templates {
         match TemplateSet::from_fasta(path) {
             Ok(set) => {
@@ -1828,10 +1967,15 @@ fn main() {
         }
     } else if !args.no_phase_sync {
         log_info!("Phase sync pass 1: one template unit per array (turn off with --no-phase-sync)...");
-        let (cands, n_arrays) = collect_template_candidates(
+        let (cands, cache, n_arrays) = collect_template_candidates(
             &args.input, num_workers, &predefined_cuts, depth, &method, max_period, &autocorr_params,
         );
         log_info!("Phase sync pass 1: {} of {} arrays gave a template unit", cands.len(), n_arrays);
+        let n_cached = cache.iter().filter(|c| c.is_some()).count();
+        if n_cached < n_arrays {
+            log_info!("Phase sync: {} of {} decompositions reused in pass 2 (the rest do not tile their array and are recomputed)", n_cached, n_arrays);
+        }
+        own_cache = Arc::new(cache);
         // No usable unit at all (e.g. only telomeric or microsatellite arrays):
         // keep going with an empty set, so every array is cut at its own anchor
         // and marked no_template_match, and say so.
@@ -1877,6 +2021,7 @@ fn main() {
         let worker_method = method.clone();
         let worker_params = autocorr_params;
         let worker_phase = phase_config.clone();
+        let worker_cache = Arc::clone(&own_cache);
 
         let handle = thread::spawn(move || {
             loop {
@@ -1897,6 +2042,8 @@ fn main() {
                             max_period,
                             &worker_params,
                             worker_phase.as_deref(),
+                            worker_cache.get(input.index).and_then(|c| c.as_ref()),
+                            false,
                         );
                         tx.send(Some(result)).expect("Failed to send result");
                     }
