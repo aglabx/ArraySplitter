@@ -34,8 +34,10 @@ md5sum "$NEW" "$OLD" "$FT" "$CA" "$FG/FAtoGDB" "$FG/ONEview" > "$W/binaries.md5"
 { "$NEW" --version; "$OLD" --version; } > "$W/binaries.version"
 
 asplit() { # bin lane input tag [options]
-  local bin=$1 lane=$2 in=$3 tag=$4; shift 4
-  "$TIME" -v -o "$W/logs/${lane}_$tag.time" "$bin" -i "$IN/$in.fa" -o "$W/$lane/$tag" -t 4 "$@" \
+  local bin=$1 lane=$2 in=$3 tag=$4 nops=""; shift 4
+  # v1.10.0 made family phase sync the default; Table 5 / Figure 2 use own-anchor cuts.
+  "$bin" --help 2>&1 | grep -q -- '--no-phase-sync' && nops="--no-phase-sync"
+  "$TIME" -v -o "$W/logs/${lane}_$tag.time" "$bin" -i "$IN/$in.fa" -o "$W/$lane/$tag" -t 4 $nops "$@" \
     > "$W/logs/${lane}_$tag.log" 2>&1 || { echo "run_cat113: $lane $tag failed (logs/${lane}_$tag.log)" >&2; exit 1; }
   [ -s "$W/$lane/$tag.summary.tsv" ] || { echo "run_cat113: no $lane/$tag.summary.tsv" >&2; exit 1; }
 }

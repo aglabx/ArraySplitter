@@ -79,9 +79,12 @@ def make_tandem_fasta(seq, n_copies, out_path, header):
 
 def run_arraysplitter(asplit_bin, fasta_path, out_prefix, max_period=100000, threads=2):
     """Run ArraySplitter and return the dict from summary.tsv (single record)."""
+    # v1.10.0 made family phase sync the default; this benchmark uses own-anchor cuts.
+    help_text = subprocess.run([asplit_bin, '--help'], capture_output=True, text=True).stdout
+    nops = ['--no-phase-sync'] if '--no-phase-sync' in help_text else []
     subprocess.run([asplit_bin, '-i', fasta_path, '-o', out_prefix,
                     '--max-period', str(max_period), '-t', str(threads),
-                    '--method', 'autocorr'],
+                    '--method', 'autocorr'] + nops,
                    check=True, capture_output=True)
     summary_path = out_prefix + '.summary.tsv'
     with open(summary_path) as f:

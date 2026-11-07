@@ -1,46 +1,13 @@
-# ArraySplitter regression baseline — post-iter-5 schema (locked 2026-05-21)
+# ArraySplitter regression baseline — default mode (family phase sync), v1.10.0
 #
-# Layered history (each entry below is byte-stable against the prior step
-# unless marked with *):
+# Since v1.10.0 the default run builds family templates in a first pass and cuts
+# every array at its family template (see README "Family phase across arrays").
+# The own-anchor outputs that this file locked before are now in
+# zfinch_own_anchor.manifest.tsv (run with --no-phase-sync).
 #
-#   01500ba (iter-2)  baseline: triple_accel SIMD ED across the codebase.
-#                       behaviour-preserving; output bytes identical to e23932c.
-#
-#   718cf74 (iter-5)  intermediate HORs as first-class rows in hors.tsv:
-#                       *.hors.tsv      gains `level` + `parent_idx` columns
-#                                       and rows of type=sub_hor for level>=2.
-#                       *.monomers.tsv  `parent_idx` now references the
-#                                       deepest enclosing hors.tsv row;
-#                                       new `parent_level` column reports
-#                                       which level that is.
-#                        .decomposed.fasta, .lengths, .summary.tsv unchanged.
-#
-#   ecf4fcd (no_period) .summary.tsv gains a trailing `status` column
-#                       ({ok | no_period}); no_period marks the degenerate
-#                       "period == array length" fallback (paper review #6).
-#                       Column VALUES of every prior field are byte-identical;
-#                       the other 4 output files are unchanged (verified: their
-#                       md5s below are untouched).
-#
-#   44618a8 (iter-6)    peer review bug fixes: parent_idx off-by-one fix,
-#                       subsampling de-aliasing via SplitMix64 stratified jitter,
-#                       canonical orientation tie-break, and Option<usize> ED.
-#                       - parent_idx correctly references enclosing top-level
-#                         monomer in hors.tsv even with left flanks (100% clean joins).
-#                       - subsampling de-aliasing adjusts chr2_mat/pat period from
-#                         695 to true peak 697; hor_autocorr deltas < 0.018.
-#
-#   v1.8.2 (round 2)    Missing edit distance represented as NA rather than 0
-#                       in hors.tsv, monomers.tsv, and summary.tsv.
-#                       - sub_hor rows use NA for edit distances and ed_per_bp.
-#                       - uncomputed adjacent/template comparisons output NA.
-#
-#   v1.10.0 (phase)     .summary.tsv gains trailing `family_id`, `phase_source`,
-#                       `template_score` columns (family phase templates,
-#                       --templates / --phase-sync). Without those flags they are
-#                       `-`, `own_anchor`, `-`; columns 1-25 are byte-identical
-#                       and the other 4 output files are unchanged (md5s below
-#                       untouched).
+# Default-mode outputs on this panel: 33 families (.templates.fasta), 330 of 429
+# arrays phased (265 template, 65 template_hor), 99 no_template_match (periods
+# < 22 bp, 75 of them period 6). Phased arrays have no sub_hor rows.
 #
 # Input:   test_data/zebra_finch_satdna.fasta (60.01 Mbp, 429 arrays)
 # Command: arraysplitter -i test_data/zebra_finch_satdna.fasta \
@@ -51,8 +18,9 @@
 # diffs the binary's output against the rows below.
 #
 # Columns: extension<TAB>md5<TAB>size_bytes<TAB>line_count
-.decomposed.fasta	d013efdb4c846614af079546898eb3fa	60488876	858
-.lengths	f507a57087175479194c104ff6186a1a	1381261	858
-.summary.tsv	851e3bde9910b9febe327a5e17e3ed2c	1660306	430
-.hors.tsv	e46df6937de961a74dcebf877314d035	106806566	444346
-.monomers.tsv	60c58a8c5f91091e488c3eefc5a375da	114961382	511366
+.decomposed.fasta	4c0114d0e205143622b5d4224d5ae1b1	60437369	858
+.lengths	81621e045b78c32de5363ba4d76e408f	1144914	858
+.summary.tsv	e96317a570026399e741138ee7c6f1b0	1580797	430
+.hors.tsv	607ff274b70b7ca2fb5c05ed946987b6	98068633	373577
+.monomers.tsv	fc8d956d9d4c7d43b43ab337d71d7020	97200006	387374
+.templates.fasta	b0a72ac8bff75a38f4c5ab92c7066d38	34611	66

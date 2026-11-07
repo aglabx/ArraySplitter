@@ -74,7 +74,10 @@ fi
 
 if [[ "${SKIP_RUN}" -eq 0 ]]; then
     echo "[1/6] Running ArraySplitter on zebra finch satDNA panel..."
-    "${BIN}" -i "${ZF_FA}" -o "${PREFIX}" -t "${THREADS}" --method autocorr
+    # v1.10.0 made family phase sync the default; these tables were made with own-anchor cuts,
+    # so pass --no-phase-sync to binaries that know it (older binaries reject unknown flags).
+    NOPS=""; "${BIN}" --help 2>&1 | grep -q -- '--no-phase-sync' && NOPS="--no-phase-sync"
+    "${BIN}" -i "${ZF_FA}" -o "${PREFIX}" -t "${THREADS}" --method autocorr ${NOPS}
     echo "      Decomposition complete: $(wc -l < "${PREFIX}.summary.tsv") arrays in summary.tsv"
 else
     echo "[1/6] Skipping ArraySplitter run (reusing ${PREFIX})"

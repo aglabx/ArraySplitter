@@ -92,7 +92,7 @@ All output is **deterministically sorted by chromosome and genomic position** (c
 | `.hors.tsv` | HOR-level decomposition (18 columns; includes level + parent_idx for intermediate HOR rows) |
 | `.monomers.tsv` | Base-level monomers from recursive decomposition (18 columns; includes parent_level) |
 | `.summary.tsv` | One-row-per-array summary with HOR and monomer statistics (28 columns) |
-| `.templates.fasta` | Family templates built by `--phase-sync` (only with that flag) |
+| `.templates.fasta` | Family templates built in the first pass (default mode; not written with `--templates` or `--no-phase-sync`) |
 | `.lengths` | Fragment lengths for each array |
 
 ### Summary TSV Columns (`.summary.tsv`)
@@ -129,9 +129,9 @@ One row per array combining HOR-level and monomer-level statistics. Useful for o
 | `period_classes` | Base monomer size classes: `period:count,...` sorted by count desc (e.g., `171:85` = homogeneous, `171:85,2420:3` = heterogeneous) |
 | `status` | `ok`, or `no_period` when no period was found (the whole array is one piece) |
 | **Family phase** | (see [Family phase across arrays](#family-phase-across-arrays-reads)) |
-| `family_id` | Template the array was cut at; `-` without templates or when no template matched |
-| `phase_source` | `own_anchor` (no templates), `template`, `template_hor` (HOR units snapped to the template), `template_no_cut`, `no_template_match` (templates given, none matched: own anchor used) |
-| `template_score` | Fraction of the array's 11-mers found in its best template; `-` without templates |
+| `family_id` | Template the array was cut at; `-` with `--no-phase-sync` or when no template matched |
+| `phase_source` | `own_anchor` (`--no-phase-sync`), `template`, `template_hor` (HOR units snapped to the template), `template_no_cut`, `no_template_match` (templates given, none matched: own anchor used) |
+| `template_score` | Fraction of the array's 11-mers found in its best template; `-` with `--no-phase-sync` |
 
 ### HORs TSV Columns (`.hors.tsv`)
 
@@ -242,6 +242,7 @@ Arrays are oriented to canonical form:
 - Primary rule: A > T (more A's than T's)
 - Secondary rule: C > G (if A=T)
 - Non-canonical arrays are reverse complemented
+- With family phase (default), arrays matched to a template are oriented to the template strand instead
 
 ### 2. Period Detection via Autocorrelation
 
@@ -295,14 +296,18 @@ simulated 3 × 178-bp HOR, 12 reads of one locus gave leaf boundaries at 20 diff
 afterwards does not help: rotation commutes with cutting only when neighbours are identical, so it produces
 chimeras of two neighbours.
 
-A **template** fixes the phase for a family: one monomer sequence whose position 0 is the cut point.
+A **template** fixes the phase for a family: one monomer sequence whose position 0 is the cut point. Since v1.10.0
+this is the default.
 
 ```bash
+# Default: build templates from the input itself (first pass), then cut with them
+arraysplitter -i reads.fa -o out                   # writes out.templates.fasta
+
 # Templates you already have (plain A/C/G/T, one monomer per record)
 arraysplitter -i reads.fa -o out --templates cen178.fa
 
-# Build templates from the input itself (first pass), then cut with them
-arraysplitter -i reads.fa -o out --phase-sync      # writes out.templates.fasta
+# v1.9.x behaviour: every array at its own anchor, recursive sub_hor levels
+arraysplitter -i reads.fa -o out --no-phase-sync
 ```
 
 For each array:
@@ -323,14 +328,17 @@ Things to know:
   `family=` and `phase=`.
 - Arrays that match no template are cut at their own anchor and marked `no_template_match`; the run log reports
   how many.
-- Templates must be at least 22 bp, so short-period repeats (telomeric TTAGGG, microsatellites) get no family under
-  `--phase-sync` and stay on their own anchor (`no_template_match`). On the zebra finch panel this was 99 of 429
+- Templates must be at least 22 bp, so short-period repeats (telomeric TTAGGG, microsatellites) get no family in
+  the default mode and stay on their own anchor (`no_template_match`). On the zebra finch panel this was 99 of 429
   arrays, 75 of them period 6; the other 330 were phased into 33 families.
-- `--phase-sync` takes one medoid leaf per array, groups them by shared 11-mers (a candidate scoring < 0.25 to every
+- The default first pass takes one medoid leaf per array, groups them by shared 11-mers (a candidate scoring < 0.25 to every
   family founds a new one, phased to its closest family when it scores ≥ 0.05) and writes them to
   `<out>.templates.fasta`. Position 0 of an automatic family is its seed array's own cut, so it is arbitrary but
   shared. To compare runs or datasets, cut them all with the same `--templates` file; rerunning with the written
-  file reproduces the `--phase-sync` output byte for byte. The first pass doubles the run time.
+  file reproduces the default output byte for byte. The first pass doubles the run time (zebra finch panel:
+  5.2 → 10.1 min); `--no-phase-sync` skips it.
+- If no array yields a usable unit, the run continues with own anchors, every array is marked `no_template_match`
+  and the log says so.
 
 ## Methods
 
@@ -371,7 +379,8 @@ Options:
                            finch panel raising to 32000 was ~33% slower wall-time and exposed
                            a different hor_period in 14 of 429 arrays. autocorr method only.
   --templates <FASTA>      Family templates: cut every matching array at template position 0
-  --phase-sync             Build family templates from the input (first pass), then cut with them
+  --no-phase-sync          Own anchor per array, recursive sub_hor levels (v1.9.x behaviour)
+  --phase-sync             Default; accepted for old command lines
   --template-min-score <F> Minimum 11-mer fraction to assign an array to a template [default: 0.05]
   --stats                  Print detailed statistics
   --top-outliers <N>       Number of outliers to show [default: 10]
@@ -380,10 +389,12 @@ Options:
 
 ## Releases
 
-- **v1.10.0** adds family phase templates (`--templates`, `--phase-sync`): every array (read) of a repeat family is
-  oriented to one strand and cut at one shared position of the monomer, so pieces of the same locus are comparable
-  across reads. `.summary.tsv` gains `family_id`, `phase_source` and `template_score`; without the new flags the
-  other columns and the other four output files are unchanged.
+- **v1.10.0** makes family phase the default: a first pass builds family templates from the input, and every array
+  (read) of a family is oriented to one strand and cut at one shared position of the monomer, so pieces of the same
+  locus are comparable across reads. `--templates` supplies the templates instead; `--no-phase-sync` restores the
+  v1.9.x cuts byte for byte (plus three new `.summary.tsv` columns: `family_id`, `phase_source`,
+  `template_score`). Phased arrays have no `sub_hor` rows. The benchmark scripts and the paper notebook pass
+  `--no-phase-sync` to binaries that support it, so they keep reproducing the published tables.
 - **v1.9.1** keeps the piece before the first constellation cut as a flank child (v1.9.0 dropped it, so a few HOR
   copies were not tiled by their monomers), and adds `scripts/benchmark/check_tiling.py`, one-to-one boundary matching
   in the sweep-set scorer, and the corrected cat benchmark scripts (Table 5 / Figure 2 from one table, boundary check

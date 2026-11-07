@@ -16,6 +16,9 @@ set -eu
 OUT=ablation_arm_a
 mkdir -p "$OUT"
 ASPLIT=~/asplit_bench/arraysplitter_repo/src/rust/arraysplitter/target/release/arraysplitter
+# v1.10.0 made family phase sync the default; these tables were made with own-anchor cuts,
+# so pass --no-phase-sync to binaries that know it (older binaries reject unknown flags).
+NOPS=""; "$ASPLIT" --help 2>&1 | grep -q -- '--no-phase-sync' && NOPS="--no-phase-sync"
 
 SIM=~/asplit_bench/sim_fixtures.fasta
 ZF=~/asplit_bench/zf.fa
@@ -32,7 +35,7 @@ run_cell() {
     fi
     echo "--- ${label} ${tag} ---"
     /usr/bin/time -f 'real %es' \
-        "$ASPLIT" -i "$fa" -o "$out" --max-period 100000 -t 4 --method autocorr "$@" \
+        "$ASPLIT" -i "$fa" -o "$out" --max-period 100000 -t 4 --method autocorr $NOPS "$@" \
         2>&1 | tail -2
 }
 

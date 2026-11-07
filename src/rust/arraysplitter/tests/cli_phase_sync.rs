@@ -144,11 +144,12 @@ fn cli_templates_cut_every_read_at_template_zero_and_flag_unmatched() {
 }
 
 #[test]
-fn cli_phase_sync_builds_one_family_and_reruns_identically_from_its_templates() {
+fn cli_default_phase_sync_builds_one_family_and_reruns_identically_from_its_templates() {
     let dir = workdir("cli_phase_sync");
     let (reads, array, _rotated) = write_inputs(&dir);
     let prefix = dir.join("auto");
-    let out = run(&["-i", reads.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "-t", "2", "--phase-sync"]);
+    // No flags: phase sync is the default.
+    let out = run(&["-i", reads.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "-t", "2"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{}", stderr);
 
@@ -234,4 +235,65 @@ fn cli_rejects_bad_templates_and_conflicting_flags() {
     ]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used with"));
+}
+
+#[test]
+fn cli_no_phase_sync_keeps_own_anchors_and_explicit_flag_still_parses() {
+    let dir = workdir("cli_no_phase_sync");
+    let (reads, _array, _rotated) = write_inputs(&dir);
+    let prefix = dir.join("own");
+    let out = run(&["-i", reads.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "-t", "2", "--no-phase-sync"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!prefix.with_extension("templates.fasta").exists());
+    for row in read_tsv(&prefix.with_extension("summary.tsv")) {
+        assert_eq!((row["family_id"].as_str(), row["phase_source"].as_str(), row["template_score"].as_str()),
+                   ("-", "own_anchor", "-"), "{:?}", row);
+    }
+    let fasta = fs::read_to_string(prefix.with_extension("decomposed.fasta")).unwrap();
+    assert!(!fasta.contains(" family="), "own-anchor headers must not carry family tags");
+    // Own-anchor leaves come from the recursive descent, not from a template.
+    let sources: std::collections::BTreeSet<String> = read_tsv(&prefix.with_extension("monomers.tsv"))
+        .into_iter()
+        .filter(|r| r["type"] == "base_monomer")
+        .map(|r| r["source"].clone())
+        .collect();
+    assert!(sources.iter().all(|s| !s.starts_with("template")), "{:?}", sources);
+
+    // The old explicit flag is accepted and equals the default.
+    let p_flag = dir.join("flag");
+    let p_dflt = dir.join("dflt");
+    for (p, extra) in [(&p_flag, Some("--phase-sync")), (&p_dflt, None)] {
+        let mut args = vec!["-i", reads.to_str().unwrap(), "-o", p.to_str().unwrap(), "-t", "2"];
+        args.extend(extra);
+        let o = run(&args);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert_eq!(
+        fs::read(p_flag.with_extension("monomers.tsv")).unwrap(),
+        fs::read(p_dflt.with_extension("monomers.tsv")).unwrap()
+    );
+
+    let out = run(&["-i", reads.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "--phase-sync", "--no-phase-sync"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used with"));
+}
+
+#[test]
+fn cli_default_on_short_period_input_runs_and_flags_every_array() {
+    let dir = workdir("cli_short_period");
+    let fa = dir.join("telo.fa");
+    fs::write(&fa, format!(">telo1\n{}\n>telo2\n{}\n", "TTAGGG".repeat(800), "CCCTAA".repeat(500))).unwrap();
+    let prefix = dir.join("out");
+    let out = run(&["-i", fa.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "-t", "2"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}", stderr);
+    assert!(stderr.contains("phase sync built no family"), "{}", stderr);
+    assert!(stderr.contains("2 of 2 arrays matched no template"), "{}", stderr);
+    let summary = read_tsv(&prefix.with_extension("summary.tsv"));
+    assert_eq!(summary.len(), 2);
+    for row in &summary {
+        assert_eq!(row["phase_source"], "no_template_match", "{:?}", row);
+        assert_eq!(row["hor_period"], "6", "{:?}", row);
+    }
+    assert_eq!(fs::read_to_string(prefix.with_extension("templates.fasta")).unwrap(), "");
 }

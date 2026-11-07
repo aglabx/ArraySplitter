@@ -20,7 +20,9 @@ while read -r label; do
 done < "$LIST"
 "$BIN" --version > "$W/binary.version"
 md5sum "$BIN" > "$W/binary.md5"
-"$BIN" -i "$W/arrays.fa" -o "$W/out" -t 4 "$@" > "$W/run.log" 2>&1 || { echo "asplit_on_arrays: $BIN failed (see $W/run.log)" >&2; exit 1; }
+# v1.10.0 made family phase sync the default; this table uses own-anchor cuts.
+NOPS=""; "$BIN" --help 2>&1 | grep -q -- '--no-phase-sync' && NOPS="--no-phase-sync"
+"$BIN" -i "$W/arrays.fa" -o "$W/out" -t 4 $NOPS "$@" > "$W/run.log" 2>&1 || { echo "asplit_on_arrays: $BIN failed (see $W/run.log)" >&2; exit 1; }
 [ -s "$W/out.summary.tsv" ] || { echo "asplit_on_arrays: no $W/out.summary.tsv" >&2; exit 1; }
 printf 'label\tlength\thor_period\thor_n_monomers\tmono_period\tmono_n_monomers\tmono_mean_ed_tmpl\tmono_consensus\n'
 awk -F'\t' 'NR == FNR {want[$1] = 1; order[++n] = $1; next}

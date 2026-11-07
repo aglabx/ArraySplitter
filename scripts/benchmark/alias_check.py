@@ -19,7 +19,10 @@ bin_path = REPO + '/src/rust/arraysplitter/target/release/arraysplitter'
 if not os.path.isfile(bin_path):
     import shutil
     bin_path = shutil.which('arraysplitter') or bin_path
-subprocess.run([bin_path, '-i', W + '/alias/alias.fa', '-o', W + '/alias/out', '-t', '2'],
+# v1.10.0 made family phase sync the default; this check uses own-anchor cuts.
+_help = subprocess.run([bin_path, '--help'], capture_output=True, text=True).stdout
+nops = ['--no-phase-sync'] if '--no-phase-sync' in _help else []
+subprocess.run([bin_path, '-i', W + '/alias/alias.fa', '-o', W + '/alias/out', '-t', '2'] + nops,
                check=True, stderr=subprocess.DEVNULL)
 csv.field_size_limit(10**9)
 import numpy as np

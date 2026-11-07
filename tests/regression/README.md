@@ -7,7 +7,8 @@ intentional schema changes can be distinguished from accidental drift.
 
 | File | Role |
 |---|---|
-| `zfinch_iter2.manifest.tsv` | Locked md5/size/line-count for the 5 outputs on `test_data/zebra_finch_satdna.fasta`. Header comments record the binary SHA, command, and lock date. |
+| `zfinch_iter2.manifest.tsv` | Locked md5/size/line-count for the default-mode outputs (family phase sync, 6 files incl. `.templates.fasta`) on `test_data/zebra_finch_satdna.fasta`. Header comments record the command and history. |
+| `zfinch_own_anchor.manifest.tsv` | Same panel with `--no-phase-sync` (v1.9.x own-anchor cuts). Its `# Args:` header line is passed to the binary. |
 | `run.sh` | Builds the release binary, runs it on the input, and diffs the 5 outputs against the manifest. Exits 0 on full match, 1 otherwise. |
 
 ## How to run
@@ -16,6 +17,7 @@ intentional schema changes can be distinguished from accidental drift.
 bash tests/regression/run.sh             # build + run + check
 bash tests/regression/run.sh --no-build  # skip cargo build (binary already present)
 bash tests/regression/run.sh --keep      # don't delete the run output dir
+MANIFEST=tests/regression/zfinch_own_anchor.manifest.tsv bash tests/regression/run.sh   # own-anchor mode
 ```
 
 Runs land under `results/regression_runs/zfinch_<timestamp>_<pid>/` (deleted

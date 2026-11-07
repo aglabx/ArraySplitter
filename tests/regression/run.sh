@@ -6,6 +6,8 @@
 #   bash tests/regression/run.sh                  # build + run + check
 #   bash tests/regression/run.sh --no-build       # skip cargo build
 #   bash tests/regression/run.sh --keep           # keep run outputs on disk
+#   MANIFEST=tests/regression/zfinch_own_anchor.manifest.tsv \
+#       bash tests/regression/run.sh              # --no-phase-sync (own anchors)
 #   MANIFEST=tests/regression/<other>.manifest \
 #       bash tests/regression/run.sh              # use a non-default manifest
 
@@ -62,8 +64,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[run] ${BIN} -i <input> -o ${PREFIX} -t 4 --method autocorr"
-"${BIN}" -i "${INPUT}" -o "${PREFIX}" -t 4 --method autocorr >/dev/null 2>&1
+# Extra CLI options for this manifest: a `# Args: ...` line in its header.
+EXTRA_ARGS=$(sed -n 's/^# Args:[[:space:]]*//p' "${MANIFEST}" | head -1)
+echo "[run] ${BIN} -i <input> -o ${PREFIX} -t 4 --method autocorr ${EXTRA_ARGS}"
+"${BIN}" -i "${INPUT}" -o "${PREFIX}" -t 4 --method autocorr ${EXTRA_ARGS} >/dev/null 2>&1
 
 # md5 implementation differs between macOS (md5 -q) and Linux (md5sum).
 if command -v md5 >/dev/null 2>&1; then

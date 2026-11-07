@@ -230,14 +230,20 @@ struct Args {
     /// is oriented to its strand and cut at its position 0, so all arrays
     /// (reads) of a family share one phase. Arrays matching no template keep
     /// their own anchor and are marked `no_template_match` in summary.tsv.
-    #[arg(long, conflicts_with = "phase_sync")]
+    #[arg(long, conflicts_with_all = ["phase_sync", "no_phase_sync"])]
     templates: Option<String>,
 
-    /// Build family templates from the input itself (a first pass over all
-    /// arrays), write them to <output>.templates.fasta, then cut every array
-    /// at its family template as with --templates. Doubles the run time.
-    #[arg(long)]
+    /// Default behaviour, kept so existing command lines still parse: build
+    /// family templates from the input itself (a first pass over all arrays),
+    /// write them to <output>.templates.fasta, then cut every array at its
+    /// family template as with --templates. The first pass doubles the run time.
+    #[arg(long, conflicts_with = "no_phase_sync")]
     phase_sync: bool,
+
+    /// Turn family phase off: every array is cut at its own anchor k-mer and
+    /// leaves come from the recursive descent (sub_hor rows), as in v1.9.x.
+    #[arg(long)]
+    no_phase_sync: bool,
 
     /// Minimum fraction of an array's 11-mers found in a template for the
     /// array to be assigned to that family. Used with --templates / --phase-sync.
@@ -1820,17 +1826,23 @@ fn main() {
                 std::process::exit(2);
             }
         }
-    } else if args.phase_sync {
-        log_info!("Phase sync pass 1: one template unit per array...");
+    } else if !args.no_phase_sync {
+        log_info!("Phase sync pass 1: one template unit per array (turn off with --no-phase-sync)...");
         let (cands, n_arrays) = collect_template_candidates(
             &args.input, num_workers, &predefined_cuts, depth, &method, max_period, &autocorr_params,
         );
         log_info!("Phase sync pass 1: {} of {} arrays gave a template unit", cands.len(), n_arrays);
+        // No usable unit at all (e.g. only telomeric or microsatellite arrays):
+        // keep going with an empty set, so every array is cut at its own anchor
+        // and marked no_template_match, and say so.
         let set = match build_templates(cands, args.template_min_score, DEFAULT_FAMILY_SCORE) {
             Ok(set) => set,
             Err(e) => {
-                eprintln!("Error: --phase-sync: {}", e);
-                std::process::exit(3);
+                eprintln!(
+                    "{} - arraysplitter - WARNING - phase sync built no family: {}; all arrays use their own anchor",
+                    timestamp(), e
+                );
+                TemplateSet::default()
             }
         };
         let templates_path = format!("{}.templates.fasta", output_prefix);
