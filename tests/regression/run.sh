@@ -35,6 +35,13 @@ if [[ ! -f "${INPUT}" && -f "${INPUT}.gz" ]]; then
     gunzip -k "${INPUT}.gz"
 fi
 [[ -f "${INPUT}"    ]] || { echo "Input not found:    ${INPUT}"    >&2; exit 2; }
+# A truncated or placeholder input makes every output header-only and every
+# row FAIL, which reads like a regression in the binary. Name the real cause.
+if ! grep -q '^>' "${INPUT}"; then
+    echo "Input has no FASTA records: ${INPUT} ($(wc -c < "${INPUT}" | tr -d ' ') bytes)." >&2
+    echo "Move it aside so run.sh re-extracts ${INPUT}.gz." >&2
+    exit 2
+fi
 
 if [[ "${NO_BUILD}" -eq 0 ]]; then
     echo "[build] cargo build --release"

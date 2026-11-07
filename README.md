@@ -91,7 +91,8 @@ All output is **deterministically sorted by chromosome and genomic position** (c
 | `.decomposed.fasta` | Monomers with orientation info in headers |
 | `.hors.tsv` | HOR-level decomposition (18 columns; includes level + parent_idx for intermediate HOR rows) |
 | `.monomers.tsv` | Base-level monomers from recursive decomposition (18 columns; includes parent_level) |
-| `.summary.tsv` | One-row-per-array summary with HOR and monomer statistics (24 columns) |
+| `.summary.tsv` | One-row-per-array summary with HOR and monomer statistics (28 columns) |
+| `.templates.fasta` | Family templates built by `--phase-sync` (only with that flag) |
 | `.lengths` | Fragment lengths for each array |
 
 ### Summary TSV Columns (`.summary.tsv`)
@@ -126,6 +127,11 @@ One row per array combining HOR-level and monomer-level statistics. Useful for o
 | `mono_quality` | Per-position support |
 | `cut_sequence` | Anchor k-mer used for splitting |
 | `period_classes` | Base monomer size classes: `period:count,...` sorted by count desc (e.g., `171:85` = homogeneous, `171:85,2420:3` = heterogeneous) |
+| `status` | `ok`, or `no_period` when no period was found (the whole array is one piece) |
+| **Family phase** | (see [Family phase across arrays](#family-phase-across-arrays-reads)) |
+| `family_id` | Template the array was cut at; `-` without templates or when no template matched |
+| `phase_source` | `own_anchor` (no templates), `template`, `template_hor` (HOR units snapped to the template), `template_no_cut`, `no_template_match` (templates given, none matched: own anchor used) |
+| `template_score` | Fraction of the array's 11-mers found in its best template; `-` without templates |
 
 ### HORs TSV Columns (`.hors.tsv`)
 
@@ -280,6 +286,52 @@ Results are:
 - Within chromosome, sorted by start position
 - Fully deterministic across runs
 
+## Family phase across arrays (reads)
+
+Without templates every array picks its own anchor k-mer: the best uniqueness × regularity score, ties broken
+alphabetically. Two reads of the same locus can therefore be cut at different positions of the monomer (on a
+simulated 3 × 178-bp HOR, 12 reads of one locus gave leaf boundaries at 20 different offsets; see
+`src/rust/arraysplitter/tests/phase_sync.rs`). Where adjacent monomers differ (HORs), pieces cut at different phases are different sequences, and rotating them
+afterwards does not help: rotation commutes with cutting only when neighbours are identical, so it produces
+chimeras of two neighbours.
+
+A **template** fixes the phase for a family: one monomer sequence whose position 0 is the cut point.
+
+```bash
+# Templates you already have (plain A/C/G/T, one monomer per record)
+arraysplitter -i reads.fa -o out --templates cen178.fa
+
+# Build templates from the input itself (first pass), then cut with them
+arraysplitter -i reads.fa -o out --phase-sync      # writes out.templates.fasta
+```
+
+For each array:
+1. The family and strand are chosen by shared 11-mers (`--template-min-score`, default 0.05). The array is
+   oriented to the template strand (this replaces the A > T rule for matched arrays).
+2. Every 11-mer shared with the template votes for the template position 0 of its monomer; the cuts are the vote
+   peaks that lie on one lattice of template length.
+3. The pieces before the first cut and after the last cut are flanks (`template_left_flank` /
+   `template_right_flank`). When the array's own period is a HOR (≥ 1.5 template lengths), its HOR boundaries are
+   moved to the nearest cut, so HOR units also start at template position 0 (`phase_source = template_hor`).
+4. Leaves (`.monomers.tsv`) are the template units themselves: every leaf runs from one position 0 to the next,
+   including whole monomers inside the flank pieces. A unit ≥ 1.5 template lengths (one cut had too few votes) is
+   kept whole and labelled `template_gap`.
+
+Things to know:
+- The template defines the leaf unit, so template-cut arrays have no recursive `sub_hor` rows.
+- `cut_sequence` is the template's first 11 bp for every array of the family; `.decomposed.fasta` headers gain
+  `family=` and `phase=`.
+- Arrays that match no template are cut at their own anchor and marked `no_template_match`; the run log reports
+  how many.
+- Templates must be at least 22 bp, so short-period repeats (telomeric TTAGGG, microsatellites) get no family under
+  `--phase-sync` and stay on their own anchor (`no_template_match`). On the zebra finch panel this was 99 of 429
+  arrays, 75 of them period 6; the other 330 were phased into 33 families.
+- `--phase-sync` takes one medoid leaf per array, groups them by shared 11-mers (a candidate scoring < 0.25 to every
+  family founds a new one, phased to its closest family when it scores ≥ 0.05) and writes them to
+  `<out>.templates.fasta`. Position 0 of an automatic family is its seed array's own cut, so it is arbitrary but
+  shared. To compare runs or datasets, cut them all with the same `--templates` file; rerunning with the written
+  file reproduces the `--phase-sync` output byte for byte. The first pass doubles the run time.
+
 ## Methods
 
 ### `autocorr` (Default)
@@ -318,6 +370,9 @@ Options:
                            that the default cap hides. Cost is O(L × max_period); on the zebra
                            finch panel raising to 32000 was ~33% slower wall-time and exposed
                            a different hor_period in 14 of 429 arrays. autocorr method only.
+  --templates <FASTA>      Family templates: cut every matching array at template position 0
+  --phase-sync             Build family templates from the input (first pass), then cut with them
+  --template-min-score <F> Minimum 11-mer fraction to assign an array to a template [default: 0.05]
   --stats                  Print detailed statistics
   --top-outliers <N>       Number of outliers to show [default: 10]
   -V, --version            Print version
@@ -325,6 +380,10 @@ Options:
 
 ## Releases
 
+- **v1.10.0** adds family phase templates (`--templates`, `--phase-sync`): every array (read) of a repeat family is
+  oriented to one strand and cut at one shared position of the monomer, so pieces of the same locus are comparable
+  across reads. `.summary.tsv` gains `family_id`, `phase_source` and `template_score`; without the new flags the
+  other columns and the other four output files are unchanged.
 - **v1.9.1** keeps the piece before the first constellation cut as a flank child (v1.9.0 dropped it, so a few HOR
   copies were not tiled by their monomers), and adds `scripts/benchmark/check_tiling.py`, one-to-one boundary matching
   in the sweep-set scorer, and the corrected cat benchmark scripts (Table 5 / Figure 2 from one table, boundary check

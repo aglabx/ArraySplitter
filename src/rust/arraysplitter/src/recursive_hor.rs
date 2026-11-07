@@ -9,6 +9,7 @@ use crate::anchor_by_period::find_anchor_by_period_with_fallback;
 use crate::multiplet_split::split_multiplets;
 use crate::constellation;
 use crate::config::{AutocorrParams, PeriodFinder};
+use crate::phase_template::PhasedLeaf;
 use triple_accel::levenshtein_exp;
 
 /// Pick the period finder that matches the user's `--period-finder` choice at
@@ -389,6 +390,16 @@ pub fn decompose_hors_to_base(
         params,
     );
 
+    finalize_result(all_base_monomers, intermediate_hors, max_depth)
+}
+
+/// Shared tail of every leaf builder: indices, edit-distance metrics, summary
+/// statistics, consensus and period classes.
+fn finalize_result(
+    mut all_base_monomers: Vec<BaseMonomer>,
+    intermediate_hors: Vec<IntermediateHor>,
+    max_depth: usize,
+) -> RecursiveResult {
     // Assign global indices
     for (i, mono) in all_base_monomers.iter_mut().enumerate() {
         mono.global_idx = i;
@@ -452,6 +463,41 @@ pub fn decompose_hors_to_base(
         quality_str,
         period_classes,
     }
+}
+
+/// Leaves cut at a family template (`--templates` / `--phase-sync`).
+///
+/// No recursive descent: the template defines the leaf unit. Each leaf is a
+/// direct child of the top-level piece `parent` (hors.tsv idx), so
+/// `deepest_hor_level` is 1 and `level` is 1.
+pub fn recursive_result_from_leaves(leaves: &[PhasedLeaf], period: usize) -> RecursiveResult {
+    let mut sub_idx_by_parent: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let base_monomers: Vec<BaseMonomer> = leaves
+        .iter()
+        .map(|leaf| {
+            let sub = sub_idx_by_parent.entry(leaf.parent).or_insert(0);
+            let sub_idx = *sub;
+            *sub += 1;
+            BaseMonomer {
+                sequence: leaf.seq.clone(),
+                hor_idx: leaf.parent,
+                global_idx: 0,
+                sub_idx,
+                level: 1,
+                period,
+                autocorr: 0.0,
+                source: leaf.source.clone(),
+                ed_tmpl: None,
+                ed_prev: None,
+                ed_next: None,
+                ed_per_bp: 0.0,
+                cv: 0.0,
+                deepest_hor_idx: leaf.parent,
+                deepest_hor_level: 1,
+            }
+        })
+        .collect();
+    finalize_result(base_monomers, Vec::new(), if leaves.is_empty() { 0 } else { 1 })
 }
 
 /// Convenience wrapper for `decompose_hors_to_base` when monomers are sequentially indexed 0..N.

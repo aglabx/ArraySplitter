@@ -19,8 +19,12 @@ use arraysplitter_rs::{
     decompose_array, decompose_array_with_cuts, decompose_array_autocorr,
     apply_all_heuristics, parse_cuts, get_revcomp,
     decompose::is_canonical_orientation,
-    recursive_hor::{RecursiveResult, decompose_hors_to_base, DEFAULT_MIN_SUBMONOMER_LEN},
+    recursive_hor::{RecursiveResult, decompose_hors_to_base, recursive_result_from_leaves, DEFAULT_MIN_SUBMONOMER_LEN},
     config::{AutocorrParams, PeriodFinder},
+    phase_template::{
+        build_templates, layout_from_template, TemplateCandidate, TemplateSet,
+        DEFAULT_FAMILY_SCORE, DEFAULT_MIN_TEMPLATE_SCORE,
+    },
 };
 
 /// Global maximum monomer length for ED calculation (set from CLI)
@@ -220,6 +224,31 @@ struct Args {
     /// Decomposition method: autocorr (new pipeline), classic (old), both (run both for comparison)
     #[arg(long, default_value = "autocorr")]
     method: String,
+
+    /// FASTA of family templates (one monomer each, plain A/C/G/T). Position 0
+    /// of a template is the family cut point: every array matching a template
+    /// is oriented to its strand and cut at its position 0, so all arrays
+    /// (reads) of a family share one phase. Arrays matching no template keep
+    /// their own anchor and are marked `no_template_match` in summary.tsv.
+    #[arg(long, conflicts_with = "phase_sync")]
+    templates: Option<String>,
+
+    /// Build family templates from the input itself (a first pass over all
+    /// arrays), write them to <output>.templates.fasta, then cut every array
+    /// at its family template as with --templates. Doubles the run time.
+    #[arg(long)]
+    phase_sync: bool,
+
+    /// Minimum fraction of an array's 11-mers found in a template for the
+    /// array to be assigned to that family. Used with --templates / --phase-sync.
+    #[arg(long, default_value_t = DEFAULT_MIN_TEMPLATE_SCORE)]
+    template_min_score: f64,
+}
+
+/// Family templates in use for this run (`--templates` / `--phase-sync`).
+struct PhaseConfig {
+    templates: TemplateSet,
+    min_score: f64,
 }
 
 /// Input record for workers
@@ -263,6 +292,11 @@ struct OutputRecord {
     quality_str: String,
     // Recursive HOR decomposition:
     recursive_result: RecursiveResult,
+    // Family phase (templates):
+    family_id: String,
+    /// own_anchor | template | template_hor | template_no_cut | no_template_match
+    phase_source: String,
+    template_score: Option<f64>,
 }
 
 /// Process a single array
@@ -275,20 +309,35 @@ fn process_array(
     method: &str,
     max_period: usize,
     autocorr_params: &AutocorrParams,
+    phase: Option<&PhaseConfig>,
 ) -> OutputRecord {
     let array_len = array.len();
 
     // Normalize to uppercase for consistent processing
     let array_upper = array.to_uppercase();
 
-    let is_canonical = is_canonical_orientation(&array_upper);
-    let (working_array, was_reversed) = if is_canonical {
-        (array_upper, false)
-    } else {
-        (get_revcomp(&array_upper), true)
+    // With templates, the family template decides the strand; otherwise the
+    // composition rule (A > T, then C > G) does.
+    let template_match = phase.and_then(|p| p.templates.assign(&array_upper));
+    let matched = match (phase, template_match) {
+        (Some(p), Some(m)) if m.score >= p.min_score => Some((p, m)),
+        _ => None,
+    };
+    let (working_array, was_reversed) = match matched {
+        Some((_, m)) => {
+            if m.reverse { (get_revcomp(&array_upper), true) } else { (array_upper, false) }
+        }
+        None => {
+            if is_canonical_orientation(&array_upper) {
+                (array_upper, false)
+            } else {
+                (get_revcomp(&array_upper), true)
+            }
+        }
     };
 
-    let (decomposition, cut_sequence, period, autocorr_period, autocorr_value, monomer_sources) =
+    let mut template_leaves: Option<Vec<arraysplitter_rs::PhasedLeaf>> = None;
+    let (mut decomposition, mut cut_sequence, mut period, autocorr_period, autocorr_value, mut monomer_sources) =
         match method {
             "autocorr" => {
                 let result = decompose_array_autocorr(&working_array, verbose, max_period, autocorr_params);
@@ -335,6 +384,29 @@ fn process_array(
             }
         };
 
+    // --- Family template: re-cut at template position 0 ---
+    let (family_id, phase_source, template_score) = match (phase, matched, template_match) {
+        (None, _, _) => ("-".to_string(), "own_anchor".to_string(), None),
+        (Some(_), None, m) => ("-".to_string(), "no_template_match".to_string(), Some(m.map_or(0.0, |m| m.score))),
+        (Some(_), Some((p, m)), _) => {
+            let template = &p.templates.templates[m.template_idx];
+            let layout = layout_from_template(&working_array, &decomposition, period, template);
+            let source = if layout.sources.len() == 1 && layout.sources[0] == "template_flank_no_cut" {
+                "template_no_cut"
+            } else if layout.hor_snapped {
+                "template_hor"
+            } else {
+                "template"
+            };
+            decomposition = layout.pieces;
+            monomer_sources = layout.sources;
+            period = layout.period;
+            cut_sequence = template.cut_kmer().to_string();
+            template_leaves = Some(layout.leaves);
+            (template.id.clone(), source.to_string(), Some(m.score))
+        }
+    };
+
     // --- Compute all per-monomer stats in the worker thread ---
 
     // Determine flank threshold
@@ -353,6 +425,8 @@ fn process_array(
         let source = if i < monomer_sources.len() { monomer_sources[i].as_str() } else { "" };
         if source.contains("flank") {
             "flank"
+        } else if source.starts_with("template") {
+            "monomer"
         } else if source == "no_period" || source == "no_anchor" {
             "monomer"
         } else if method == "autocorr" {
@@ -462,13 +536,25 @@ fn process_array(
     // Recursive HOR decomposition: decompose each HOR monomer into base-level monomers.
     // Pairs each monomer sequence with its 0-based index in `decomposition` so parent_idx
     // in monomers.tsv and intermediate_hors in hors.tsv correctly join with the parent row.
-    let hor_monomer_seqs: Vec<(usize, String)> = decomposition.iter()
-        .enumerate()
-        .filter(|(i, _)| piece_types[*i] == "monomer")
-        .map(|(i, m)| (i, m.clone()))
-        .collect();
+    // (Not needed when a family template defines the leaves.)
+    let hor_monomer_seqs: Vec<(usize, String)> = if template_leaves.is_some() {
+        Vec::new()
+    } else {
+        decomposition.iter()
+            .enumerate()
+            .filter(|(i, _)| piece_types[*i] == "monomer")
+            .map(|(i, m)| (i, m.clone()))
+            .collect()
+    };
 
-    let recursive_result = if !hor_monomer_seqs.is_empty() {
+    let recursive_result = if let Some(leaves) = &template_leaves {
+        // The template defines the leaf unit: no recursive descent.
+        let leaf_period = phase
+            .zip(matched)
+            .map(|(p, (_, m))| p.templates.templates[m.template_idx].len())
+            .unwrap_or(period);
+        recursive_result_from_leaves(leaves, leaf_period)
+    } else if !hor_monomer_seqs.is_empty() {
         decompose_hors_to_base(
             &hor_monomer_seqs,
             DEFAULT_MIN_SUBMONOMER_LEN,
@@ -533,7 +619,141 @@ fn process_array(
         iupac_str,
         quality_str,
         recursive_result,
+        family_id,
+        phase_source,
+        template_score,
     }
+}
+
+/// Representative leaf of one array for automatic templates: the medoid (least
+/// total edit distance) of up to 20 evenly sampled leaves whose length is
+/// within 20% of the median leaf length. A real leaf is used rather than the
+/// positional consensus, which degrades after the first indel.
+fn template_candidate(rec: &OutputRecord) -> Option<TemplateCandidate> {
+    let leaves = &rec.recursive_result.base_monomers;
+    if leaves.len() < 3 {
+        return None;
+    }
+    let mut lens: Vec<usize> = leaves.iter().map(|m| m.sequence.len()).collect();
+    lens.sort_unstable();
+    let med = lens[lens.len() / 2];
+    if med > MAX_ED_LEN.load(Ordering::Relaxed) {
+        return None;
+    }
+    let near: Vec<&str> = leaves
+        .iter()
+        .map(|m| m.sequence.as_str())
+        .filter(|s| s.len() * 5 >= med * 4 && s.len() * 5 <= med * 6)
+        .collect();
+    if near.len() < 3 {
+        return None;
+    }
+    let step = (near.len() / 20).max(1);
+    let sample: Vec<&str> = near.iter().step_by(step).take(20).copied().collect();
+    let mut best = 0usize;
+    let mut best_sum = usize::MAX;
+    for (i, a) in sample.iter().enumerate() {
+        let sum: usize = sample
+            .iter()
+            .map(|b| edit_distance(a, b).unwrap_or(a.len().max(b.len())))
+            .sum();
+        if sum < best_sum {
+            best_sum = sum;
+            best = i;
+        }
+    }
+    Some(TemplateCandidate {
+        array_id: rec.header.clone(),
+        seq: sample[best].to_string(),
+        support: near.len(),
+    })
+}
+
+/// `--phase-sync` pass 1: decompose every array with its own anchor and keep
+/// one candidate unit per array. Returns (candidates, arrays read).
+fn collect_template_candidates(
+    input_path: &str,
+    num_workers: usize,
+    cuts: &Option<Vec<String>>,
+    depth: usize,
+    method: &str,
+    max_period: usize,
+    params: &AutocorrParams,
+) -> (Vec<TemplateCandidate>, usize) {
+    let (input_tx, input_rx) = mpsc::sync_channel::<Option<InputRecord>>(num_workers * 2);
+    let (cand_tx, cand_rx) = mpsc::sync_channel::<Option<Option<TemplateCandidate>>>(num_workers * 2);
+    let total_count = Arc::new(AtomicUsize::new(0));
+    let total_bp = Arc::new(AtomicU64::new(0));
+
+    let reader_total = Arc::clone(&total_count);
+    let path = input_path.to_string();
+    let reader = thread::spawn(move || {
+        reader_thread(path, input_tx, num_workers, reader_total, total_bp);
+    });
+
+    let input_rx = Arc::new(std::sync::Mutex::new(input_rx));
+    let mut workers = Vec::new();
+    for _ in 0..num_workers {
+        let rx = Arc::clone(&input_rx);
+        let tx = cand_tx.clone();
+        let cuts = cuts.clone();
+        let method = method.to_string();
+        let params = *params;
+        workers.push(thread::spawn(move || loop {
+            let record = {
+                let rx = rx.lock().unwrap();
+                rx.recv()
+            };
+            match record {
+                Ok(Some(input)) => {
+                    let rec = process_array(
+                        &input.id, &input.sequence, &cuts, depth, false, &method, max_period, &params, None,
+                    );
+                    tx.send(Some(template_candidate(&rec))).expect("Failed to send candidate");
+                }
+                Ok(None) | Err(_) => {
+                    tx.send(None).expect("Failed to send termination");
+                    break;
+                }
+            }
+        }));
+    }
+    drop(cand_tx);
+
+    let mut candidates = Vec::new();
+    let mut seen = 0usize;
+    let mut finished = 0usize;
+    while finished < num_workers {
+        match cand_rx.recv() {
+            Ok(Some(c)) => {
+                seen += 1;
+                if seen % 100 == 0 {
+                    eprint!("\r{} - arraysplitter - INFO - Phase sync pass 1: {} arrays", timestamp(), seen);
+                }
+                if let Some(c) = c {
+                    candidates.push(c);
+                }
+            }
+            Ok(None) => finished += 1,
+            Err(_) => break,
+        }
+    }
+    eprint!("\r{:120}\r", "");
+    reader.join().expect("Reader thread panicked");
+    for w in workers {
+        w.join().expect("Worker thread panicked");
+    }
+    (candidates, seen)
+}
+
+/// Write templates as 2-line FASTA (`>id description` / sequence).
+fn write_templates_fasta(path: &str, set: &TemplateSet) -> std::io::Result<()> {
+    let mut w = BufWriter::new(File::create(path)?);
+    for t in &set.templates {
+        writeln!(w, ">{} {}", t.id, t.description)?;
+        writeln!(w, "{}", t.seq)?;
+    }
+    w.flush()
 }
 
 /// Reader thread: reads FASTA and sends records to channel
@@ -976,6 +1196,7 @@ fn writer_thread(
     num_workers: usize,
     collect_stats: bool,
     top_outliers: usize,
+    templates_active: bool,
 ) {
     let output_file = format!("{}.decomposed.fasta", output_prefix);
     let hors_file = format!("{}.hors.tsv", output_prefix);
@@ -1001,7 +1222,7 @@ fn writer_thread(
     writeln!(fw_monomers, "array_id\ttype\tidx\tlength\tsource\ted_tmpl\ted_prev\ted_next\tperiod\tautocorr\tn_expected\ted_per_bp\tcv\tcut_sequence\torientation\tparent_idx\tsequence\tparent_level").unwrap();
 
     // Summary TSV header (one row per array with HOR and monomer statistics + consensus)
-    writeln!(fw_summary, "array_id\tarray_length\torientation\tmethod\thor_period\thor_autocorr\thor_n_monomers\thor_mean_ed_tmpl\thor_mean_ed_prev\thor_cv\thor_consensus\thor_iupac\thor_quality\tmono_period\tmono_autocorr\tmono_n_monomers\tmono_mean_ed_tmpl\tmono_mean_ed_prev\tmono_cv\tmono_consensus\tmono_iupac\tmono_quality\tcut_sequence\tperiod_classes\tstatus").unwrap();
+    writeln!(fw_summary, "array_id\tarray_length\torientation\tmethod\thor_period\thor_autocorr\thor_n_monomers\thor_mean_ed_tmpl\thor_mean_ed_prev\thor_cv\thor_consensus\thor_iupac\thor_quality\tmono_period\tmono_autocorr\tmono_n_monomers\tmono_mean_ed_tmpl\tmono_mean_ed_prev\tmono_cv\tmono_consensus\tmono_iupac\tmono_quality\tcut_sequence\tperiod_classes\tstatus\tfamily_id\tphase_source\ttemplate_score").unwrap();
 
     let mut processed = 0;
     let mut finished_workers = 0;
@@ -1009,6 +1230,9 @@ fn writer_thread(
 
     // Collect per-array stats if requested (only stats, not full results)
     let mut all_stats: Vec<ArrayStats> = Vec::new();
+
+    // Arrays per phase_source value (reported at the end when templates are used).
+    let mut phase_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
 
     // Streaming: write each result immediately as it arrives
     loop {
@@ -1269,9 +1493,13 @@ fn writer_thread(
                     // decomposition from "couldn't find a period" instead of counting the latter
                     // as coverage (paper review #6; avoids a silent fallback).
                     let status = if result.period >= result.array_len { "no_period" } else { "ok" };
+                    let template_score_str = result.template_score
+                        .map(|v| format!("{:.4}", v))
+                        .unwrap_or_else(|| "-".to_string());
+                    *phase_counts.entry(result.phase_source.clone()).or_insert(0) += 1;
 
                     writeln!(
-                        fw_summary, "{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        fw_summary, "{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         result.header,
                         result.array_len,
                         orientation,
@@ -1297,14 +1525,20 @@ fn writer_thread(
                         cut_seq,
                         rec.period_classes,
                         status,
+                        result.family_id,
+                        result.phase_source,
+                        template_score_str,
                     ).unwrap();
                 }
 
                 // Write FASTA
-                let header_info = format!(
+                let mut header_info = format!(
                     "{} cut={} orientation={} n_monomers={} period={} method={}",
                     result.header, cut_seq, orientation, result.n_monomers, result.period, result.method
                 );
+                if templates_active {
+                    header_info.push_str(&format!(" family={} phase={}", result.family_id, result.phase_source));
+                }
                 writeln!(fw, ">{}", header_info).unwrap();
                 let seqs: Vec<&str> = result.monomers.iter().map(|m| m.sequence.as_str()).collect();
                 writeln!(fw, "{}", seqs.join(" ")).unwrap();
@@ -1358,6 +1592,22 @@ fn writer_thread(
     // Clear the progress line and print final decomposition summary
     eprint!("\r{:120}\r", "");  // clear progress line
     log_info!("Decomposed: {}/{} arrays, {} monomers", processed, total, total_monomers);
+    if templates_active {
+        let parts: Vec<String> = phase_counts.iter().map(|(k, v)| format!("{} {}", v, k)).collect();
+        log_info!("Phase: {}", parts.join(", "));
+        if let Some(n) = phase_counts.get("no_template_match") {
+            eprintln!(
+                "{} - arraysplitter - WARNING - {} of {} arrays matched no template and were cut at their own anchor (phase_source=no_template_match in summary.tsv)",
+                timestamp(), n, processed
+            );
+        }
+        if let Some(n) = phase_counts.get("template_no_cut") {
+            eprintln!(
+                "{} - arraysplitter - WARNING - {} arrays matched a template but no cut position was found; each is written as one flank (phase_source=template_no_cut)",
+                timestamp(), n
+            );
+        }
+    }
 
     // Sort all TSV files by genomic position
     log_info!("Sorting output by genomic position...");
@@ -1554,6 +1804,47 @@ fn main() {
             }),
     };
 
+    // Family templates: from a file, or built from the input in a first pass.
+    if !(args.template_min_score > 0.0 && args.template_min_score <= 1.0) {
+        eprintln!("Error: --template-min-score must be in (0, 1], got {}", args.template_min_score);
+        std::process::exit(2);
+    }
+    let phase_config: Option<Arc<PhaseConfig>> = if let Some(path) = &args.templates {
+        match TemplateSet::from_fasta(path) {
+            Ok(set) => {
+                log_info!("Templates: {} families from {}", set.len(), path);
+                Some(Arc::new(PhaseConfig { templates: set, min_score: args.template_min_score }))
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                std::process::exit(2);
+            }
+        }
+    } else if args.phase_sync {
+        log_info!("Phase sync pass 1: one template unit per array...");
+        let (cands, n_arrays) = collect_template_candidates(
+            &args.input, num_workers, &predefined_cuts, depth, &method, max_period, &autocorr_params,
+        );
+        log_info!("Phase sync pass 1: {} of {} arrays gave a template unit", cands.len(), n_arrays);
+        let set = match build_templates(cands, args.template_min_score, DEFAULT_FAMILY_SCORE) {
+            Ok(set) => set,
+            Err(e) => {
+                eprintln!("Error: --phase-sync: {}", e);
+                std::process::exit(3);
+            }
+        };
+        let templates_path = format!("{}.templates.fasta", output_prefix);
+        if let Err(e) = write_templates_fasta(&templates_path, &set) {
+            eprintln!("Error: cannot write {}: {}", templates_path, e);
+            std::process::exit(1);
+        }
+        log_info!("Phase sync: {} families written to {} (reuse with --templates)", set.len(), templates_path);
+        Some(Arc::new(PhaseConfig { templates: set, min_score: args.template_min_score }))
+    } else {
+        None
+    };
+    let templates_active = phase_config.is_some();
+
     // Spawn reader thread
     let reader_total = Arc::clone(&total_count);
     let reader_bp = Arc::clone(&total_bp_count);
@@ -1573,6 +1864,7 @@ fn main() {
         let cuts = predefined_cuts.clone();
         let worker_method = method.clone();
         let worker_params = autocorr_params;
+        let worker_phase = phase_config.clone();
 
         let handle = thread::spawn(move || {
             loop {
@@ -1592,6 +1884,7 @@ fn main() {
                             &worker_method,
                             max_period,
                             &worker_params,
+                            worker_phase.as_deref(),
                         );
                         tx.send(Some(result)).expect("Failed to send result");
                     }
@@ -1613,7 +1906,7 @@ fn main() {
     let collect_stats = args.stats;
     let top_outliers = args.top_outliers;
     let writer_handle = thread::spawn(move || {
-        writer_thread(output_rx, output_prefix, writer_total, num_workers, collect_stats, top_outliers);
+        writer_thread(output_rx, output_prefix, writer_total, num_workers, collect_stats, top_outliers, templates_active);
     });
 
     // Wait for completion

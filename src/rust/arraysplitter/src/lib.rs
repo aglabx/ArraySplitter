@@ -32,6 +32,7 @@ pub mod anchor_by_period;
 pub mod multiplet_split;
 pub mod recursive_hor;
 pub mod constellation;
+pub mod phase_template;
 
 pub use config::{AutocorrParams, PeriodFinder};
 
@@ -116,11 +117,26 @@ pub use heuristics::{
     apply_all_heuristics,
 };
 
+pub use phase_template::{
+    PhaseTemplate,
+    PhasedLayout,
+    PhasedLeaf,
+    TemplateCandidate,
+    TemplateMatch,
+    TemplateSet,
+    build_templates,
+    layout_from_template,
+    DEFAULT_FAMILY_SCORE,
+    DEFAULT_MIN_TEMPLATE_SCORE,
+    TEMPLATE_K,
+};
+
 pub use recursive_hor::{
     BaseMonomer,
     RecursiveResult,
     decompose_hors_to_base,
     decompose_hors_to_base_seqs,
+    recursive_result_from_leaves,
     DEFAULT_MIN_SUBMONOMER_LEN,
     DEFAULT_AUTOCORR_THRESHOLD,
 };

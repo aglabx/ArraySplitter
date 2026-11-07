@@ -1,0 +1,237 @@
+//! End-to-end checks of `--templates` and `--phase-sync` through the binary:
+//! output columns and values, leaf phase in monomers.tsv, the unmatched-array
+//! surface, and errors on bad template files.
+
+mod common;
+use common::*;
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const SHIFT: usize = 40;
+const N_READS: usize = 12;
+
+fn workdir(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    if d.exists() {
+        fs::remove_dir_all(&d).unwrap();
+    }
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_arraysplitter"))
+        .args(args)
+        .output()
+        .expect("failed to start arraysplitter")
+}
+
+/// Reads r00..r11 from the simulated HOR array plus one unrelated sequence.
+fn write_inputs(dir: &Path) -> (PathBuf, Vec<u8>, String) {
+    let (array, a) = simulate_array();
+    let reads = simulate_reads(&array, N_READS);
+    let mut fa = String::new();
+    for (i, r) in reads.iter().enumerate() {
+        fa.push_str(&format!(">r{:02}\n{}\n", i, r.seq));
+    }
+    let mut rng = Rng(7);
+    let unrelated: String = (0..3000).map(|_| rng.base() as char).collect();
+    fa.push_str(&format!(">unrelated\n{}\n", unrelated));
+    let path = dir.join("reads.fa");
+    fs::write(&path, fa).unwrap();
+    let rotated = format!(
+        "{}{}",
+        std::str::from_utf8(&a[SHIFT..]).unwrap(),
+        std::str::from_utf8(&a[..SHIFT]).unwrap()
+    );
+    (path, array, rotated)
+}
+
+fn read_tsv(path: &Path) -> Vec<HashMap<String, String>> {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {}", path.display(), e));
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
+    lines
+        .map(|l| {
+            let cols: Vec<&str> = l.split('\t').collect();
+            assert_eq!(cols.len(), header.len(), "ragged row in {}: {}", path.display(), l);
+            header.iter().zip(cols).map(|(h, c)| (h.to_string(), c.to_string())).collect()
+        })
+        .collect()
+}
+
+fn hamming(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).filter(|(x, y)| x != y).count()
+}
+
+/// Smallest Hamming distance of `leaf` to the array at positions ≡ phase (mod 178).
+fn best_at_phase(leaf: &[u8], array: &[u8], phase: usize) -> usize {
+    (0..)
+        .map(|j| phase + j * MONO)
+        .take_while(|&p| p + leaf.len() <= array.len())
+        .map(|p| hamming(leaf, &array[p..p + leaf.len()]))
+        .min()
+        .unwrap()
+}
+
+/// Leaves of the reads (not the unrelated array) from monomers.tsv.
+fn read_leaves(prefix: &Path) -> Vec<(String, String)> {
+    read_tsv(&prefix.with_extension("monomers.tsv"))
+        .into_iter()
+        .filter(|r| r["type"] == "base_monomer" && r["array_id"].starts_with('r'))
+        .map(|r| (r["array_id"].clone(), r["sequence"].clone()))
+        .collect()
+}
+
+#[test]
+fn cli_templates_cut_every_read_at_template_zero_and_flag_unmatched() {
+    let dir = workdir("cli_templates");
+    let (reads, array, rotated) = write_inputs(&dir);
+    let tmpl = dir.join("tmpl.fa");
+    fs::write(&tmpl, format!(">cen178 test family\n{}\n", rotated.to_lowercase())).unwrap();
+    let prefix = dir.join("out");
+    let out = run(&[
+        "-i", reads.to_str().unwrap(),
+        "-o", prefix.to_str().unwrap(),
+        "-t", "2",
+        "--templates", tmpl.to_str().unwrap(),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}", stderr);
+    assert!(stderr.contains("Templates: 1 families"), "{}", stderr);
+    assert!(
+        stderr.contains("1 of 13 arrays matched no template and were cut at their own anchor"),
+        "{}",
+        stderr
+    );
+
+    let summary = read_tsv(&prefix.with_extension("summary.tsv"));
+    assert_eq!(summary.len(), N_READS + 1);
+    for row in &summary {
+        if row["array_id"] == "unrelated" {
+            assert_eq!(row["family_id"], "-");
+            assert_eq!(row["phase_source"], "no_template_match");
+            let score: f64 = row["template_score"].parse().unwrap();
+            assert!(score < 0.05, "{}", score);
+            continue;
+        }
+        let i: usize = row["array_id"][1..].parse().unwrap();
+        assert_eq!(row["family_id"], "cen178", "{:?}", row);
+        assert_eq!(row["phase_source"], "template_hor", "{:?}", row);
+        assert!(row["template_score"].parse::<f64>().unwrap() > 0.3, "{:?}", row);
+        assert_eq!(row["cut_sequence"], &rotated.to_uppercase()[..11]);
+        // Odd reads were simulated on the reverse strand.
+        assert_eq!(row["orientation"], if i % 2 == 1 { "rev" } else { "fwd" }, "{:?}", row);
+        assert_eq!(row["status"], "ok");
+    }
+
+    let leaves = read_leaves(&prefix);
+    assert!(leaves.len() > N_READS * 30, "only {} leaves", leaves.len());
+    for (id, seq) in &leaves {
+        assert_eq!(seq.len(), MONO, "{} leaf length", id);
+        // 1% copy + 1% read substitutions: a leaf at the right phase is within
+        // ~12 mismatches; a leaf one or more bp off is ~75% different.
+        let d = best_at_phase(seq.as_bytes(), &array, SHIFT);
+        assert!(d <= 12, "{} leaf is not at template position 0 (best Hamming {})", id, d);
+    }
+
+    let fasta = fs::read_to_string(prefix.with_extension("decomposed.fasta")).unwrap();
+    assert!(fasta.contains(" family=cen178 phase=template_hor"), "{}", &fasta[..300]);
+    assert!(fasta.contains(">unrelated ") && fasta.contains(" family=- phase=no_template_match"));
+}
+
+#[test]
+fn cli_phase_sync_builds_one_family_and_reruns_identically_from_its_templates() {
+    let dir = workdir("cli_phase_sync");
+    let (reads, array, _rotated) = write_inputs(&dir);
+    let prefix = dir.join("auto");
+    let out = run(&["-i", reads.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "-t", "2", "--phase-sync"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}", stderr);
+
+    let tpath = prefix.with_extension("templates.fasta");
+    let templates = fs::read_to_string(&tpath).unwrap();
+    let headers: Vec<&str> = templates.lines().filter(|l| l.starts_with('>')).collect();
+    assert_eq!(headers.len(), 1, "expected one family:\n{}", templates);
+    assert!(headers[0].starts_with(">fam1 seed=r"), "{}", headers[0]);
+
+    let summary = read_tsv(&prefix.with_extension("summary.tsv"));
+    for row in summary.iter().filter(|r| r["array_id"] != "unrelated") {
+        assert_eq!(row["family_id"], "fam1", "{:?}", row);
+        assert_eq!(row["phase_source"], "template_hor", "{:?}", row);
+    }
+
+    // All leaves of all reads share one strand and phase. The auto template
+    // comes from one read's working strand, which may be the reverse of the
+    // simulated array, so take strand and phase from the first leaf.
+    let rc_array = arraysplitter_rs::get_revcomp(std::str::from_utf8(&array).unwrap()).into_bytes();
+    let leaves = read_leaves(&prefix);
+    let first = leaves[0].1.as_bytes();
+    let (strand, phase) = [&array, &rc_array]
+        .iter()
+        .enumerate()
+        .flat_map(|(si, a)| (0..MONO).map(move |p| (best_at_phase(first, a, p), si, p)))
+        .min()
+        .map(|(_, si, p)| (si, p))
+        .unwrap();
+    let target = if strand == 0 { &array } else { &rc_array };
+    for (id, seq) in &leaves {
+        assert_eq!(seq.len(), MONO, "{} leaf length", id);
+        let d = best_at_phase(seq.as_bytes(), target, phase);
+        assert!(d <= 12, "{} leaf is off the shared strand/phase {}/{} (best Hamming {})", id, strand, phase, d);
+    }
+
+    // Reusing the written templates reproduces the run byte for byte.
+    let prefix2 = dir.join("reuse");
+    let out2 = run(&[
+        "-i", reads.to_str().unwrap(),
+        "-o", prefix2.to_str().unwrap(),
+        "-t", "3",
+        "--templates", tpath.to_str().unwrap(),
+    ]);
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    for ext in ["summary.tsv", "monomers.tsv", "hors.tsv", "decomposed.fasta", "lengths"] {
+        assert_eq!(
+            fs::read(prefix.with_extension(ext)).unwrap(),
+            fs::read(prefix2.with_extension(ext)).unwrap(),
+            "{} differs between --phase-sync and --templates <its templates>",
+            ext
+        );
+    }
+}
+
+#[test]
+fn cli_rejects_bad_templates_and_conflicting_flags() {
+    let dir = workdir("cli_bad_templates");
+    let (reads, _array, rotated) = write_inputs(&dir);
+    let prefix = dir.join("out");
+
+    let bad = dir.join("iupac.fa");
+    fs::write(&bad, format!(">cen\n{}R{}\n", &rotated[..50], &rotated[51..])).unwrap();
+    let out = run(&["-i", reads.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "--templates", bad.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr);
+    assert!(stderr.contains("template 'cen' has non-ACGT character 'R' at position 50"), "{}", stderr);
+    assert!(!prefix.with_extension("summary.tsv").exists(), "no output may be written on a bad template file");
+
+    let empty = dir.join("empty.fa");
+    fs::write(&empty, "").unwrap();
+    let out = run(&["-i", reads.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "--templates", empty.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("has no FASTA records"));
+
+    let missing = dir.join("missing.fa");
+    let out = run(&["-i", reads.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "--templates", missing.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read templates file"));
+
+    let out = run(&[
+        "-i", reads.to_str().unwrap(), "-o", prefix.to_str().unwrap(),
+        "--templates", bad.to_str().unwrap(), "--phase-sync",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used with"));
+}

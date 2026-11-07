@@ -35,6 +35,13 @@
 #                       - sub_hor rows use NA for edit distances and ed_per_bp.
 #                       - uncomputed adjacent/template comparisons output NA.
 #
+#   v1.10.0 (phase)     .summary.tsv gains trailing `family_id`, `phase_source`,
+#                       `template_score` columns (family phase templates,
+#                       --templates / --phase-sync). Without those flags they are
+#                       `-`, `own_anchor`, `-`; columns 1-25 are byte-identical
+#                       and the other 4 output files are unchanged (md5s below
+#                       untouched).
+#
 # Input:   test_data/zebra_finch_satdna.fasta (60.01 Mbp, 429 arrays)
 # Command: arraysplitter -i test_data/zebra_finch_satdna.fasta \
 #                        -o <prefix> -t 4 --method autocorr
@@ -46,6 +53,6 @@
 # Columns: extension<TAB>md5<TAB>size_bytes<TAB>line_count
 .decomposed.fasta	d013efdb4c846614af079546898eb3fa	60488876	858
 .lengths	f507a57087175479194c104ff6186a1a	1381261	858
-.summary.tsv	c54905ca645ec96802be3eb34c343e76	1653833	430
+.summary.tsv	851e3bde9910b9febe327a5e17e3ed2c	1660306	430
 .hors.tsv	e46df6937de961a74dcebf877314d035	106806566	444346
 .monomers.tsv	60c58a8c5f91091e488c3eefc5a375da	114961382	511366
