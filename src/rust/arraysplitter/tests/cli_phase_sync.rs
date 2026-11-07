@@ -297,3 +297,50 @@ fn cli_default_on_short_period_input_runs_and_flags_every_array() {
     }
     assert_eq!(fs::read_to_string(prefix.with_extension("templates.fasta")).unwrap(), "");
 }
+
+#[test]
+fn cli_template_must_match_the_arrays_own_monomer_period() {
+    // Reads of a 178-bp monomer HOR (A B C). Templates: the 178-bp monomer
+    // and the 534-bp trimer A+B+C. The trimer shares more 11-mers with the
+    // reads (it holds all three variants), but cutting 178-bp monomers on a
+    // 534-bp lattice gives HOR units as leaves. Every read must be assigned
+    // to the monomer template.
+    let dir = workdir("cli_period_gate");
+    let (reads, _array, rotated) = write_inputs(&dir);
+    let [a, b, c] = simulate_variants();
+    let trimer: String = [a, b, c].iter().map(|v| String::from_utf8(v.clone()).unwrap()).collect();
+    // The monomer template comes from another locus (a substitution every
+    // 14 bp), so the exact trimer scores higher on these reads.
+    let mut mono: Vec<u8> = rotated.clone().into_bytes();
+    for i in (5..mono.len()).step_by(14) {
+        mono[i] = if mono[i] == b'A' { b'C' } else { b'A' };
+    }
+    let mono = String::from_utf8(mono).unwrap();
+    let tmpl = dir.join("tmpl.fa");
+    fs::write(&tmpl, format!(">trimer\n{}\n>mono\n{}\n", trimer, mono)).unwrap();
+    let prefix = dir.join("out");
+    let out = run(&["-i", reads.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "-t", "2", "--templates", tmpl.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for row in read_tsv(&prefix.with_extension("summary.tsv")) {
+        if row["array_id"] == "unrelated" {
+            continue;
+        }
+        assert_eq!(row["family_id"], "mono", "{:?}", row);
+    }
+
+    // Only the trimer: no template of the reads' period, and the summary says so.
+    let tmpl2 = dir.join("trimer_only.fa");
+    fs::write(&tmpl2, format!(">trimer\n{}\n", trimer)).unwrap();
+    let prefix2 = dir.join("out2");
+    let out = run(&["-i", reads.to_str().unwrap(), "-o", prefix2.to_str().unwrap(), "-t", "2", "--templates", tmpl2.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}", stderr);
+    assert!(stderr.contains("matched only templates of another period"), "{}", stderr);
+    for row in read_tsv(&prefix2.with_extension("summary.tsv")) {
+        if row["array_id"] == "unrelated" {
+            continue;
+        }
+        assert_eq!(row["phase_source"], "no_template_of_period", "{:?}", row);
+        assert_eq!(row["family_id"], "-", "{:?}", row);
+    }
+}

@@ -302,7 +302,7 @@ struct OutputRecord {
     recursive_result: RecursiveResult,
     // Family phase (templates):
     family_id: String,
-    /// own_anchor | template | template_hor | template_no_cut | no_template_match
+    /// own_anchor | template | template_hor | template_no_cut | no_template_match | no_template_of_period
     phase_source: String,
     template_score: Option<f64>,
 }
@@ -383,6 +383,9 @@ struct OwnDecomp {
     period: usize,
     autocorr_period: Option<usize>,
     autocorr_value: Option<f64>,
+    /// Median leaf length of the own decomposition (set after pass 1's
+    /// recursive descent; 0 = no leaves).
+    leaf_period: usize,
 }
 
 impl OwnDecomp {
@@ -420,6 +423,7 @@ impl OwnDecomp {
             period: *period,
             autocorr_period: *ac_p,
             autocorr_value: *ac_v,
+            leaf_period: 0,
         })
     }
 
@@ -451,92 +455,8 @@ impl OwnDecomp {
     }
 }
 
-/// Process a single array
-fn process_array(
-    id: &str,
-    array: &str,
-    predefined_cuts: &Option<Vec<String>>,
-    depth: usize,
-    verbose: bool,
-    method: &str,
-    max_period: usize,
-    autocorr_params: &AutocorrParams,
-    phase: Option<&PhaseConfig>,
-    cached: Option<&OwnDecomp>,
-    candidate_only: bool,
-) -> OutputRecord {
-    let array_len = array.len();
-
-    // Normalize to uppercase for consistent processing
-    let array_upper = array.to_uppercase();
-
-    // With templates, the family template decides the strand; otherwise the
-    // composition rule (A > T, then C > G) does.
-    let canonical_reversed = !is_canonical_orientation(&array_upper);
-    let template_match = phase.and_then(|p| p.templates.assign(&array_upper));
-    let matched = match (phase, template_match) {
-        (Some(p), Some(m)) if m.score >= p.min_score => Some((p, m)),
-        _ => None,
-    };
-    let (working_array, was_reversed) = match matched {
-        Some((_, m)) => {
-            if m.reverse { (get_revcomp(&array_upper), true) } else { (array_upper, false) }
-        }
-        None => {
-            if canonical_reversed {
-                (get_revcomp(&array_upper), true)
-            } else {
-                (array_upper, false)
-            }
-        }
-    };
-
-    let mut template_leaves: Option<Vec<arraysplitter_rs::PhasedLeaf>> = None;
-    // The own decomposition is always computed on the canonical strand and
-    // mapped to the template strand when that differs, so it is the same
-    // whether it comes from the pass-1 cache or is computed here (--templates).
-    let own = match cached {
-        Some(c) => c.restore(&working_array, was_reversed),
-        None if canonical_reversed == was_reversed => {
-            own_decompose(&working_array, predefined_cuts, depth, verbose, method, max_period, autocorr_params)
-        }
-        None => {
-            let canonical = get_revcomp(&working_array);
-            let t = own_decompose(&canonical, predefined_cuts, depth, verbose, method, max_period, autocorr_params);
-            match OwnDecomp::capture(&t, &canonical, canonical_reversed) {
-                Some(c) => c.restore(&working_array, was_reversed),
-                // Pieces that do not tile cannot be mapped: cut this strand itself.
-                None => own_decompose(&working_array, predefined_cuts, depth, verbose, method, max_period, autocorr_params),
-            }
-        }
-    };
-    let (mut decomposition, mut cut_sequence, mut period, autocorr_period, autocorr_value, mut monomer_sources) = own;
-
-    // --- Family template: re-cut at template position 0 ---
-    let (family_id, phase_source, template_score) = match (phase, matched, template_match) {
-        (None, _, _) => ("-".to_string(), "own_anchor".to_string(), None),
-        (Some(_), None, m) => ("-".to_string(), "no_template_match".to_string(), Some(m.map_or(0.0, |m| m.score))),
-        (Some(_), Some((p, m)), _) => {
-            let template = &p.templates.templates[m.template_idx];
-            let layout = layout_from_template(&working_array, &decomposition, period, template);
-            let source = if layout.sources.len() == 1 && layout.sources[0] == "template_flank_no_cut" {
-                "template_no_cut"
-            } else if layout.hor_snapped {
-                "template_hor"
-            } else {
-                "template"
-            };
-            decomposition = layout.pieces;
-            monomer_sources = layout.sources;
-            period = layout.period;
-            cut_sequence = template.cut_kmer().to_string();
-            template_leaves = Some(layout.leaves);
-            (template.id.clone(), source.to_string(), Some(m.score))
-        }
-    };
-
-    // --- Compute all per-monomer stats in the worker thread ---
-
+/// Monomer / flank label of every top-level piece.
+fn classify_pieces(decomposition: &[String], monomer_sources: &[String], period: usize, method: &str) -> Vec<&'static str> {
     // Determine flank threshold
     let flank_threshold = if period > 0 {
         (period as f64 * 0.7) as usize
@@ -547,9 +467,7 @@ fn process_array(
     } else {
         0
     };
-
-    // Classify monomer vs flank
-    let piece_types: Vec<&str> = decomposition.iter().enumerate().map(|(i, monomer)| {
+    decomposition.iter().enumerate().map(|(i, monomer)| {
         let source = if i < monomer_sources.len() { monomer_sources[i].as_str() } else { "" };
         if source.contains("flank") {
             "flank"
@@ -571,7 +489,131 @@ fn process_array(
                 "monomer"
             }
         }
-    }).collect();
+    }).collect()
+}
+
+/// Median leaf length of the array's own decomposition (recursive descent of
+/// its monomer pieces), the same value process_array reports as mono_period.
+/// 0 when there are no leaves. Used to restrict templates to the array's own
+/// monomer period.
+fn own_leaf_period(own: &OwnTuple, method: &str, params: &AutocorrParams) -> usize {
+    let (pieces, _, period, _, _, sources) = own;
+    let types = classify_pieces(pieces, sources, *period, method);
+    let hor: Vec<(usize, String)> = pieces.iter().enumerate()
+        .filter(|(i, _)| types[*i] == "monomer")
+        .map(|(i, m)| (i, m.clone()))
+        .collect();
+    if hor.is_empty() {
+        return 0;
+    }
+    decompose_hors_to_base(&hor, DEFAULT_MIN_SUBMONOMER_LEN, params).median_period
+}
+
+/// Process a single array
+fn process_array(
+    id: &str,
+    array: &str,
+    predefined_cuts: &Option<Vec<String>>,
+    depth: usize,
+    verbose: bool,
+    method: &str,
+    max_period: usize,
+    autocorr_params: &AutocorrParams,
+    phase: Option<&PhaseConfig>,
+    cached: Option<&OwnDecomp>,
+    candidate_only: bool,
+) -> OutputRecord {
+    let array_len = array.len();
+
+    // Normalize to uppercase for consistent processing
+    let array_upper = array.to_uppercase();
+
+    // The own decomposition is computed (or restored from the pass-1 cache)
+    // on the canonical strand first: the template is chosen among templates
+    // that fit its leaf period, and its pieces are then mapped to the
+    // template strand. Cached and --templates runs therefore agree.
+    let canonical_reversed = !is_canonical_orientation(&array_upper);
+    let canonical = if canonical_reversed { get_revcomp(&array_upper) } else { array_upper.clone() };
+    let own_canon: OwnTuple = match cached {
+        Some(c) => c.restore(&canonical, canonical_reversed),
+        None => own_decompose(&canonical, predefined_cuts, depth, verbose, method, max_period, autocorr_params),
+    };
+
+    // Family and strand: only templates within 0.8-1.25x of the array's own
+    // leaf period are eligible. A 532-bp trimer template shares more 11-mers
+    // with HOR reads than the 178-bp monomer template, but cutting 178-bp
+    // monomers on its lattice turns HOR units into leaves.
+    let mut unmatched: Option<(&'static str, f64)> = None;
+    let matched = match phase {
+        None => None,
+        Some(p) => {
+            let leaf_period = cached
+                .map(|c| c.leaf_period)
+                .unwrap_or_else(|| own_leaf_period(&own_canon, method, autocorr_params));
+            let fits = |t: &arraysplitter_rs::PhaseTemplate| {
+                leaf_period > 0 && t.len() * 5 >= leaf_period * 4 && t.len() * 4 <= leaf_period * 5
+            };
+            match p.templates.assign_where(&array_upper, fits) {
+                Some(m) if m.score >= p.min_score => Some((p, m)),
+                m_fit => {
+                    let any = p.templates.assign(&array_upper);
+                    unmatched = Some(match any {
+                        Some(a) if a.score >= p.min_score => ("no_template_of_period", a.score),
+                        _ => ("no_template_match", m_fit.or(any).map_or(0.0, |m| m.score)),
+                    });
+                    None
+                }
+            }
+        }
+    };
+    let (working_array, was_reversed) = match matched {
+        Some((_, m)) => {
+            if m.reverse { (get_revcomp(&array_upper), true) } else { (array_upper, false) }
+        }
+        None => (canonical.clone(), canonical_reversed),
+    };
+
+    let mut template_leaves: Option<Vec<arraysplitter_rs::PhasedLeaf>> = None;
+    let own = if was_reversed == canonical_reversed {
+        own_canon
+    } else {
+        match OwnDecomp::capture(&own_canon, &canonical, canonical_reversed) {
+            Some(c) => c.restore(&working_array, was_reversed),
+            // Pieces that do not tile cannot be mapped: cut this strand itself.
+            None => own_decompose(&working_array, predefined_cuts, depth, verbose, method, max_period, autocorr_params),
+        }
+    };
+    let (mut decomposition, mut cut_sequence, mut period, autocorr_period, autocorr_value, mut monomer_sources) = own;
+
+    // --- Family template: re-cut at template position 0 ---
+    let (family_id, phase_source, template_score) = match (phase, matched) {
+        (None, _) => ("-".to_string(), "own_anchor".to_string(), None),
+        (Some(_), None) => {
+            let (status, score) = unmatched.unwrap_or(("no_template_match", 0.0));
+            ("-".to_string(), status.to_string(), Some(score))
+        }
+        (Some(_), Some((p, m))) => {
+            let template = &p.templates.templates[m.template_idx];
+            let layout = layout_from_template(&working_array, &decomposition, period, template);
+            let source = if layout.sources.len() == 1 && layout.sources[0] == "template_flank_no_cut" {
+                "template_no_cut"
+            } else if layout.hor_snapped {
+                "template_hor"
+            } else {
+                "template"
+            };
+            decomposition = layout.pieces;
+            monomer_sources = layout.sources;
+            period = layout.period;
+            cut_sequence = template.cut_kmer().to_string();
+            template_leaves = Some(layout.leaves);
+            (template.id.clone(), source.to_string(), Some(m.score))
+        }
+    };
+
+    // --- Compute all per-monomer stats in the worker thread ---
+
+    let piece_types = classify_pieces(&decomposition, &monomer_sources, period, method);
 
     // Select template monomer (median length among non-flanks)
     let mut non_flank_lengths: Vec<(usize, usize)> = decomposition.iter().enumerate()
@@ -842,11 +884,16 @@ fn collect_template_candidates(
                     let reversed = !is_canonical_orientation(&upper);
                     let working = if reversed { get_revcomp(&upper) } else { upper };
                     let own = own_decompose(&working, &cuts, depth, false, &method, max_period, &params);
-                    let cache = OwnDecomp::capture(&own, &working, reversed);
+                    let mut cache = OwnDecomp::capture(&own, &working, reversed);
                     let rec = process_array(
                         &input.id, &input.sequence, &cuts, depth, false, &method, max_period, &params, None,
                         cache.as_ref(), true,
                     );
+                    if let Some(c) = cache.as_mut() {
+                        // Same value own_leaf_period gives: process_array ran the same
+                        // classification and recursive descent on these pieces.
+                        c.leaf_period = rec.recursive_result.median_period;
+                    }
                     tx.send(Some((input.index, template_candidate(&rec), cache))).expect("Failed to send candidate");
                 }
                 Ok(None) | Err(_) => {
@@ -1743,6 +1790,12 @@ fn writer_thread(
         if let Some(n) = phase_counts.get("no_template_match") {
             eprintln!(
                 "{} - arraysplitter - WARNING - {} of {} arrays matched no template and were cut at their own anchor (phase_source=no_template_match in summary.tsv)",
+                timestamp(), n, processed
+            );
+        }
+        if let Some(n) = phase_counts.get("no_template_of_period") {
+            eprintln!(
+                "{} - arraysplitter - WARNING - {} of {} arrays matched only templates of another period (not 0.8-1.25x their own leaf period) and were cut at their own anchor (phase_source=no_template_of_period)",
                 timestamp(), n, processed
             );
         }

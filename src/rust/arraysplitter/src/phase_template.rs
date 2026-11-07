@@ -442,13 +442,92 @@ fn unit_source(len: usize, l: usize) -> &'static str {
     }
 }
 
+/// Fraction of the k-mers of `seq` found in `template`.
+fn template_similarity(seq: &[u8], template: &PhaseTemplate) -> f64 {
+    let (mut hit, mut n) = (0usize, 0usize);
+    for_each_kmer(seq, TEMPLATE_K, |_, code| {
+        n += 1;
+        if template.kmer_pos.contains_key(&code) {
+            hit += 1;
+        }
+    });
+    if n == 0 { 0.0 } else { hit as f64 / n as f64 }
+}
+
+/// Put HOR boundaries at the same HOR monomer in every read of a locus.
+///
+/// The array's own decomposition only says how many monomers a HOR has
+/// (`m = own_period / L`) and roughly where its boundaries are. Leaves get
+/// monomer ordinals (a `template_gap` leaf of two units counts as two); the
+/// residue `r` (mod m) whose leaves are on average most similar to the family
+/// template is the HOR start (ties: smaller r), and every own boundary moves
+/// to the nearest leaf with that residue. Per-leaf similarity is noisy (11-mer
+/// fractions of A-copies and B-copies overlap), so only the mean over all HOR
+/// copies decides; no single boundary is placed by its own similarity.
+fn hor_phase(snapped: &[usize], cuts: &[usize], own_period: usize, seq: &[u8], template: &PhaseTemplate) -> Vec<usize> {
+    let l = template.len();
+    let m = ((own_period as f64) / (l as f64)).round() as usize;
+    let idx: Vec<usize> = snapped.iter().filter_map(|b| cuts.binary_search(b).ok()).collect();
+    if m < 2 || idx.is_empty() || cuts.len() < 2 {
+        return snapped.to_vec();
+    }
+    let n_leaves = cuts.len() - 1;
+    let units: Vec<usize> = cuts.windows(2).map(|w| (((w[1] - w[0]) as f64 / l as f64).round() as usize).max(1)).collect();
+    let mut ord = Vec::with_capacity(cuts.len());
+    let mut acc = 0usize;
+    ord.push(0);
+    for &u in &units {
+        acc += u;
+        ord.push(acc);
+    }
+    let mut sum = vec![0.0f64; m];
+    let mut cnt = vec![0usize; m];
+    for i in 0..n_leaves {
+        if units[i] == 1 {
+            sum[ord[i] % m] += template_similarity(&seq[cuts[i]..cuts[i + 1]], template);
+            cnt[ord[i] % m] += 1;
+        }
+    }
+    let mut r = None::<(usize, f64)>;
+    for k in 0..m {
+        if cnt[k] == 0 {
+            continue;
+        }
+        let mean = sum[k] / cnt[k] as f64;
+        if r.map_or(true, |(_, b)| mean > b + 1e-12) {
+            r = Some((k, mean));
+        }
+    }
+    let r = match r {
+        Some((k, _)) => k,
+        None => return snapped.to_vec(),
+    };
+    let mut out: Vec<usize> = idx
+        .iter()
+        .filter_map(|&c| {
+            let lo = c.saturating_sub(m);
+            let hi = (c + m).min(cuts.len() - 1);
+            (lo..=hi)
+                .filter(|&j| ord[j] % m == r)
+                .min_by_key(|&j| ((ord[j] as isize - ord[c] as isize).abs(), ord[j]))
+                .map(|j| cuts[j])
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    if out.is_empty() { snapped.to_vec() } else { out }
+}
+
 /// Cut `working` (already on the template strand) at template position 0.
 ///
 /// `own_pieces` / `own_period` are the array's own decomposition. When the
 /// own period is a HOR (>= 1.5 template lengths) and the own pieces tile the
 /// array, each own HOR boundary moves to the nearest template cut (within
-/// L/2), so HOR units also start at template position 0 and keep their HOR
-/// length. Otherwise the top-level pieces are the template units themselves.
+/// L/2), and then all of them by the same number of monomers so that HOR
+/// units start at the HOR monomer most similar to the template
+/// ([`hor_phase`]). HOR units thus start at template position 0, keep their
+/// HOR length, and open with the same monomer in every read of a locus.
+/// Otherwise the top-level pieces are the template units themselves.
 pub fn layout_from_template(
     working: &str,
     own_pieces: &[String],
@@ -494,7 +573,7 @@ pub fn layout_from_template(
             }
         }
         if !snapped.is_empty() {
-            top = snapped.into_iter().collect();
+            top = hor_phase(&snapped.into_iter().collect::<Vec<_>>(), &cuts, own_period, working.as_bytes(), template);
             hor_snapped = true;
         }
     }

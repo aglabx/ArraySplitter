@@ -5,10 +5,14 @@
 # The own-anchor outputs that this file locked before are now in
 # zfinch_own_anchor.manifest.tsv (run with --no-phase-sync).
 #
-# Default-mode outputs on this panel: 30 families (.templates.fasta), 330 of 429
-# arrays phased (265 template, 65 template_hor), 99 no_template_match (periods
-# < 22 bp, 75 of them period 6). Phased arrays have no sub_hor rows.
-# Relocked after the local-lattice fix in phase_cuts (an indel no longer drops
+# Default-mode outputs on this panel: 30 families (.templates.fasta), 315 of 429
+# arrays phased (258 template, 57 template_hor), 99 no_template_match (periods
+# < 22 bp, 75 of them period 6), 15 no_template_of_period. Phased arrays have
+# no sub_hor rows.
+# Relocked again for the HOR-phase rule (HOR units open with the same monomer in
+# every read) and the period gate (templates must fit the array's own leaf
+# period).
+# Earlier relock: the local-lattice fix in phase_cuts (an indel no longer drops
 # the cuts beyond it: bp in template_gap units 25.1% -> 6.8%) and the
 # compatible-length parent rule in build_templates. Rows from aglab0 (same
 # input md5 db4f049d..., same command). The previous lock matched byte for
@@ -23,9 +27,9 @@
 # diffs the binary's output against the rows below.
 #
 # Columns: extension<TAB>md5<TAB>size_bytes<TAB>line_count
-.decomposed.fasta	7b02eaf07a649e900c3a39a3b99e482f	60480869	858
-.lengths	d12e129ef86cf40f07acf8f5a1d66723	1316316	858
-.summary.tsv	98ac988d5e4831cbf4174c47b4935476	1607572	430
-.hors.tsv	a6ac0751b692517eb1c3cab380290cc4	102793317	417079
-.monomers.tsv	6c017f8ef2ca7be7af609515387bb0e4	105376917	431318
+.decomposed.fasta	ec1c67896c9a90639ea9f274dc06b8b0	60484226	858
+.lengths	47741a9e98bec04ba88c36c391ff1331	1329175	858
+.summary.tsv	0dca043d48397755c437d2164812a4b7	1660598	430
+.hors.tsv	7d31e9d77214666555e135b333331079	104037361	426338
+.monomers.tsv	d3a45f0f2591f2236dfc951718350051	111876718	485477
 .templates.fasta	39591fa9a1ad3811f0845d2e7fd912f5	31973	60

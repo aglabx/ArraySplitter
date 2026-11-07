@@ -192,3 +192,38 @@ fn template_phase_survives_indels() {
     assert!(good_start * 100 >= n * 97, "{} of {} leaves start at template position 0", good_start, n);
     assert!(good_len * 100 >= n * 95, "{} of {} leaves are 178 +/- 3 bp", good_len, n);
 }
+
+#[test]
+fn hor_units_start_at_the_same_monomer_in_every_read() {
+    // HOR = A B C. The template comes from A, so every HOR unit of every read
+    // must start with variant A (the HOR monomer closest to the template),
+    // whichever monomer the read's own anchor put first.
+    let (array, a) = simulate_array();
+    let variants = simulate_variants();
+    let shift = 40;
+    let rot = |v: &[u8]| -> Vec<u8> { [&v[shift..], &v[..shift]].concat() };
+    let rotated: Vec<Vec<u8>> = variants.iter().map(|v| rot(v)).collect();
+    let set = TemplateSet::new(vec![PhaseTemplate::new("cen", std::str::from_utf8(&rot(&a)).unwrap(), "").unwrap()]).unwrap();
+    let reads = simulate_reads(&array, 12);
+    let hamming = |x: &[u8], y: &[u8]| x.iter().zip(y).filter(|(p, q)| p != q).count();
+
+    let mut first_variant = std::collections::BTreeMap::new();
+    for r in &reads {
+        let (_, lay) = template_layout(r, &set);
+        let mut start = 0usize;
+        let mut per_read = Vec::new();
+        for (piece, src) in lay.pieces.iter().zip(&lay.sources) {
+            if src == "template_hor" {
+                let head = &piece.as_bytes()[..MONO];
+                let v = (0..3).min_by_key(|&i| hamming(head, &rotated[i])).unwrap();
+                *first_variant.entry(v).or_insert(0usize) += 1;
+                per_read.push((v, piece.len() / MONO));
+            }
+            start += piece.len();
+        }
+        assert_eq!(start, r.seq.len());
+        eprintln!("read {} period {} HOR units (variant, monomers): {:?}", r.offset, lay.period, per_read);
+    }
+    eprintln!("first monomer variant of HOR units (0=A,1=B,2=C): {:?}", first_variant);
+    assert_eq!(first_variant.keys().copied().collect::<Vec<_>>(), vec![0], "{:?}", first_variant);
+}

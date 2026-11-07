@@ -130,7 +130,7 @@ One row per array combining HOR-level and monomer-level statistics. Useful for o
 | `status` | `ok`, or `no_period` when no period was found (the whole array is one piece) |
 | **Family phase** | (see [Family phase across arrays](#family-phase-across-arrays-reads)) |
 | `family_id` | Template the array was cut at; `-` with `--no-phase-sync` or when no template matched |
-| `phase_source` | `own_anchor` (`--no-phase-sync`), `template`, `template_hor` (HOR units snapped to the template), `template_no_cut`, `no_template_match` (templates given, none matched: own anchor used) |
+| `phase_source` | `own_anchor` (`--no-phase-sync`), `template`, `template_hor` (HOR units snapped to the template), `template_no_cut`, `no_template_match` (no template matched: own anchor used), `no_template_of_period` (only templates of another length matched: own anchor used) |
 | `template_score` | Fraction of the array's 11-mers found in its best template; `-` with `--no-phase-sync` |
 
 ### HORs TSV Columns (`.hors.tsv`)
@@ -311,8 +311,12 @@ arraysplitter -i reads.fa -o out --no-phase-sync
 ```
 
 For each array:
-1. The family and strand are chosen by shared 11-mers (`--template-min-score`, default 0.05). The array is
-   oriented to the template strand (this replaces the A > T rule for matched arrays).
+1. The family and strand are chosen by shared 11-mers (`--template-min-score`, default 0.05), among templates
+   within 0.8–1.25× of the array's own leaf period (the median leaf length of its own decomposition). A 532-bp
+   trimer template shares more 11-mers with HOR reads than the 178-bp monomer template, but cutting 178-bp monomers
+   on its lattice would make HOR units the leaves; an array that matches only templates of another length keeps its
+   own anchor and is marked `no_template_of_period`. A matched array is oriented to the template strand (this
+   replaces the A > T rule for matched arrays).
 2. Every 11-mer shared with the template votes for the template position 0 of its monomer. Vote peaks are taken
    strongest first; a peak next to an accepted cut (within 1.5 template lengths) must be one template length from
    it (±15%), and a peak with no accepted cut that close starts a new stretch. The lattice phase is local, so an
@@ -320,6 +324,9 @@ For each array:
 3. The pieces before the first cut and after the last cut are flanks (`template_left_flank` /
    `template_right_flank`). When the array's own period is a HOR (≥ 1.5 template lengths), its HOR boundaries are
    moved to the nearest cut, so HOR units also start at template position 0 (`phase_source = template_hor`).
+   Which monomer opens the HOR is the same in every read of a locus: with m = HOR period / template length, the
+   residue (mod m) of monomers that are on average most similar to the template marks the HOR start, and every HOR
+   boundary moves to the nearest monomer of that residue.
 4. Leaves (`.monomers.tsv`) are the template units themselves: every leaf runs from one position 0 to the next,
    including whole monomers inside the flank pieces. A unit ≥ 1.5 template lengths (one cut had too few votes) is
    kept whole and labelled `template_gap`.
@@ -330,6 +337,11 @@ Things to know:
   `family=` and `phase=`.
 - Arrays that match no template are cut at their own anchor and marked `no_template_match`; the run log reports
   how many.
+- What stays uncut: a stretch with no 11-mer shared with the template (a diverged variant) becomes one
+  `template_gap` unit, as does the stretch after a deletion of more than half a monomer (a cut closer than half a
+  template length to another is never kept) or a run of monomers more than 15% longer or shorter than the template.
+  On the zebra finch panel `template_gap` units hold 6.4% of phased bp, 96% of it in stretches sharing < 5% of
+  11-mers with the template; on *A. thaliana* reads 1.4%.
 - Templates must be at least 22 bp, so short-period repeats (telomeric TTAGGG, microsatellites) get no family in
   the default mode and stay on their own anchor (`no_template_match`). On the zebra finch panel this was 99 of 429
   arrays, 75 of them period 6; the other 330 were phased into 30 families.
@@ -340,8 +352,8 @@ Things to know:
   monomers. Position 0 of an automatic family is its seed array's own cut, so it is arbitrary but
   shared. To compare runs or datasets, cut them all with the same `--templates` file; rerunning with the written
   file reproduces the default output byte for byte. The first pass keeps each array's own decomposition, so the
-  second pass does not recompute it; on the zebra finch panel the default run takes 1.3× the `--no-phase-sync`
-  time (46.6 vs 36.2 s on 4 threads).
+  second pass does not recompute it; on the zebra finch panel the default run takes 1.27× the `--no-phase-sync`
+  time (48.9 vs 38.5 s on 4 threads).
 - If no array yields a usable unit, the run continues with own anchors, every array is marked `no_template_match`
   and the log says so.
 
@@ -394,7 +406,11 @@ Options:
 
 ## Releases
 
-- **v1.10.0** makes family phase the default: a first pass builds family templates from the input, and every array
+- **v1.10.0** makes family phase the default. On 58,639 *A. thaliana* CEN178 reads every CEN178 family is cut at
+  one phase, within 1 bp for 178- vs 179-bp variants (the four phases reported for the first draft are gone), and 76.6% of monomer occurrences fall in forms
+  seen at least ½·c0 = 41 times (v1.9.1 own anchors: 62.7%). The default run takes 1.27× the `--no-phase-sync`
+  time on the zebra finch panel.
+  Family phase: a first pass builds family templates from the input, and every array
   (read) of a family is oriented to one strand and cut at one shared position of the monomer, so pieces of the same
   locus are comparable across reads. `--templates` supplies the templates instead; `--no-phase-sync` restores the
   v1.9.x cuts byte for byte (plus three new `.summary.tsv` columns: `family_id`, `phase_source`,
