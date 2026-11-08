@@ -22,7 +22,8 @@ use arraysplitter_rs::{
     recursive_hor::{RecursiveResult, decompose_hors_to_base, recursive_result_from_leaves, DEFAULT_MIN_SUBMONOMER_LEN},
     config::{AutocorrParams, PeriodFinder},
     constellation::LevelRegime,
-    phase_msa::{best_family, build_msa_templates, extend_msa_templates, msa_cuts, place, star_consensus, MsaCandidate, MIN_ARRAY_IDENTITY},
+    phase_msa::{best_family, build_msa_templates, extend_msa_templates, find_descent, place, star_consensus, MsaCandidate, MIN_ARRAY_IDENTITY},
+    periodic::{wrap_align, Segment},
     phase_template::{
         build_templates, fill_gaps_with_own_cuts, layout_from_cuts, layout_from_template, TemplateCandidate, TemplateMatch, TemplateSet,
         DEFAULT_FAMILY_SCORE, DEFAULT_MIN_TEMPLATE_SCORE,
@@ -592,6 +593,39 @@ fn own_leaves(pieces: &[String], sources: &[String], period: usize, method: &str
     (cuts, seqs, leaf_sources)
 }
 
+/// Split leaves at spacer stretches of the periodic alignment: a piece inside
+/// a spacer becomes its own leaf with source `spacer` (non-template sequence,
+/// e.g. the insert of a composite HOR unit); the rest keep their source.
+fn split_spacers(leaves: Vec<arraysplitter_rs::PhasedLeaf>, spacers: &[(usize, usize)], working: &str) -> Vec<arraysplitter_rs::PhasedLeaf> {
+    if spacers.is_empty() {
+        return leaves;
+    }
+    let mut out = Vec::with_capacity(leaves.len() + spacers.len() * 2);
+    for leaf in leaves {
+        let (s, e) = (leaf.start, leaf.start + leaf.seq.len());
+        let mut bounds = vec![s, e];
+        for &(a, b) in spacers {
+            for x in [a, b] {
+                if x > s && x < e {
+                    bounds.push(x);
+                }
+            }
+        }
+        bounds.sort_unstable();
+        bounds.dedup();
+        for w in bounds.windows(2) {
+            let in_spacer = spacers.iter().any(|&(a, b)| w[0] >= a && w[1] <= b);
+            out.push(arraysplitter_rs::PhasedLeaf {
+                parent: leaf.parent,
+                start: w[0],
+                seq: working[w[0]..w[1]].to_string(),
+                source: if in_spacer { "spacer".to_string() } else { leaf.source.clone() },
+            });
+        }
+    }
+    out
+}
+
 /// Median leaf length of the array's own decomposition (recursive descent of
 /// its monomer pieces), the same value process_array reports as mono_period.
 /// 0 when there are no leaves. Used to restrict templates to the array's own
@@ -717,12 +751,24 @@ fn process_array(
                     PhaseModel::Msa => PhaseModel::Msa,
                     PhaseModel::Router => if heterogeneous { PhaseModel::Msa } else { PhaseModel::Kmer },
                 };
-                let outcome = match first {
-                    PhaseModel::Msa => {
+                // Descent first: a shorter family that explains the array cuts
+                // it at a finer level (a HOR whose own decomposition stopped at
+                // the HOR, cut into the family's monomers).
+                let descent = if p.model == PhaseModel::Router {
+                    find_descent(&canonical, leaf_period, &p.templates)
+                } else {
+                    None
+                };
+                let outcome = match (descent, first) {
+                    (Some((i, rev, id)), _) => {
+                        expert = "descent";
+                        Ok((TemplateMatch { template_idx: i, reverse: rev != canonical_reversed, score: id }, PhaseModel::Msa))
+                    }
+                    (None, PhaseModel::Msa) => {
                         expert = "msa";
                         try_msa().map(|m| (m, PhaseModel::Msa))
                     }
-                    _ => match try_kmer() {
+                    (None, _) => match try_kmer() {
                         Ok(m) => {
                             expert = "kmer";
                             Ok((m, PhaseModel::Kmer))
@@ -783,15 +829,24 @@ fn process_array(
             let mut layout = match expert_model {
                 PhaseModel::Kmer | PhaseModel::Router => layout_from_template(&working_array, &decomposition, period, template),
                 PhaseModel::Msa => {
-                    // Every own leaf is aligned to the family consensus; its cut
-                    // is where consensus position 0 falls.
-                    let (own_cuts, _, _) = own_leaves(&decomposition, &monomer_sources, period, method, autocorr_params);
-                    let intervals: Vec<(usize, usize)> = own_cuts.windows(2).map(|w| (w[0], w[1])).collect();
+                    // The whole array is aligned to the periodic template (wrap-around
+                    // DP): a cut wherever the path crosses template position 0,
+                    // spacer stretches for non-template sequence.
                     let t = template.seq.as_bytes();
-                    let cuts: Vec<usize> = msa_cuts(working_array.as_bytes(), &intervals, t).into_iter().map(|c| c.0).collect();
-                    layout_from_cuts(&working_array, &decomposition, period, template.len(), cuts, |s: &[u8]| {
-                        place(s, t).map_or(0.0, |x| x.identity)
-                    })
+                    match wrap_align(working_array.as_bytes(), t) {
+                        Some(wa) => {
+                            let mut lay = layout_from_cuts(&working_array, &decomposition, period, template.len(), wa.cuts.clone(), |s: &[u8]| {
+                                place(s, t).map_or(0.0, |x| x.identity)
+                            });
+                            let spacers: Vec<(usize, usize)> = wa.segments.iter().filter_map(|g| match g {
+                                Segment::Spacer { start, end } if end - start >= template.len() / 2 => Some((*start, *end)),
+                                _ => None,
+                            }).collect();
+                            lay.leaves = split_spacers(std::mem::take(&mut lay.leaves), &spacers, &working_array);
+                            lay
+                        }
+                        None => layout_from_template(&working_array, &decomposition, period, template),
+                    }
                 }
             };
             if layout.leaves.iter().any(|l| l.source == "template_gap") {

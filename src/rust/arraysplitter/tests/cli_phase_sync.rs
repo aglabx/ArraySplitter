@@ -347,3 +347,52 @@ fn cli_template_must_match_the_arrays_own_monomer_period() {
     }
 }
 
+
+#[test]
+fn cli_hor_of_diverged_monomers_is_cut_into_family_monomers() {
+    // A 13-monomer HOR of distinct variants (each ~30% from the family
+    // monomer, with indels), 5 copies. Given the 113-bp family monomer as a
+    // template, the array must be cut into ~113-bp monomers: by descent if
+    // its own decomposition stops at the HOR, by the msa expert otherwise.
+    let dir = workdir("cli_descent");
+    let mut rng = Rng(77);
+    let t: Vec<u8> = (0..113).map(|_| rng.base()).collect();
+    let mutate = |rng: &mut Rng, s: &[u8], rate: usize| -> Vec<u8> {
+        let mut out = Vec::new();
+        for &b in s {
+            let r = rng.below(1000);
+            if r < rate / 3 { continue; }
+            if r < 2 * rate / 3 { out.push(rng.base()); }
+            if rng.below(1000) < rate / 3 { out.push(rng.base()); } else { out.push(b); }
+        }
+        out
+    };
+    let variants: Vec<Vec<u8>> = (0..13).map(|_| mutate(&mut rng, &t, 300)).collect();
+    let mut arr = Vec::new();
+    for _ in 0..5 {
+        for v in &variants {
+            arr.extend(mutate(&mut rng, v, 10));
+        }
+    }
+    let fa = dir.join("hor.fa");
+    fs::write(&fa, format!(">hor\n{}\n", String::from_utf8(arr).unwrap())).unwrap();
+    let tmpl = dir.join("t.fa");
+    fs::write(&tmpl, format!(">mono\n{}\n", String::from_utf8(t).unwrap())).unwrap();
+    let prefix = dir.join("out");
+    let out = run(&["-i", fa.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "-t", "1", "--templates", tmpl.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}", stderr);
+    let own = run(&["-i", fa.to_str().unwrap(), "-o", dir.join("own").to_str().unwrap(), "-t", "1", "--no-phase-sync"]);
+    assert!(own.status.success());
+    let own_row = &read_tsv(&dir.join("own").with_extension("summary.tsv"))[0];
+    let row = &read_tsv(&prefix.with_extension("summary.tsv"))[0];
+    let mp: usize = row["mono_period"].parse().unwrap();
+    let n: usize = row["mono_n_monomers"].parse().unwrap();
+    assert!((106..=120).contains(&mp), "mono_period {} ({:?})", mp, row);
+    assert!(n >= 55, "only {} monomers ({:?})", n, row);
+    let own_mp: usize = own_row["mono_period"].parse().unwrap();
+    if own_mp > 200 {
+        assert_eq!(row["phase_expert"], "descent", "own leaf period {} but expert {:?}", own_mp, row["phase_expert"]);
+    }
+    eprintln!("own mono_period {} -> {} via {} ({} monomers)", own_mp, mp, row["phase_expert"], n);
+}

@@ -317,6 +317,7 @@ arraysplitter -i reads.fa -o out --no-phase-sync
 | Array (router decision, `phase_expert`) | Expert |
 |---|---|
 | no period of its own (`no_period`) | none: one piece, as before |
+| own leaf is k ≥ 2 monomers of a known family (`descent`) | periodic alignment to that family's monomer |
 | own leaf period < `--phase-min-period` (50 bp; telomeric, microsatellites) (`short_period`) | own anchor, no family |
 | long and homogeneous (`kmer`) | k-mer expert: 11-mer votes on one template monomer |
 | long and heterogeneous (`msa`) | MSA expert: every monomer aligned, with gaps, to a family consensus |
@@ -327,6 +328,14 @@ constellation. Calibration: the 113-bp cat HOR fields have median 0.04 (75% belo
 *A. thaliana* CEN178 reads have median 0.61 (1.3% and 3.5% below 0.15). A homogeneous array that matches no
 template by 11-mers is handed to the MSA expert (`kmer_to_msa`). `--phase-model kmer|msa` forces one expert for
 every long array.
+
+*Descent* is checked first: when the array's own decomposition stopped at a HOR (a few copies of diverged
+monomers, so neither recursion nor the constellation splits it), a family monomer from other arrays can cut it.
+A family template qualifies when the own leaf period is k ≥ 2 template lengths (one unit within 4%), the family is
+supported (≥ 5 leaves of its seed array, or user-given), and a sample window aligns to it with ≥ 60% aligned at
+identity ≥ 0.60 and a cost ≥ 0.08 edits per base below the same window shuffled. The shortest qualifying template
+wins. (The shuffled-null gain alone does not separate true from false descent: a 56-bp piece of the CEN178 monomer
+gains 0.09 on *A. thaliana* reads; the whole-multiple and support conditions reject it.)
 
 ### k-mer expert (homogeneous arrays)
 
@@ -349,8 +358,12 @@ Monomers of a heterogeneous HOR can differ by up to ~45%, with indels, so exact 
 2. The family is the template of compatible length whose circular alignment to that consensus (both strands) has
    the highest identity, at least 0.62. Random 113-bp units reach 0.566; copies diverged 45% (substitutions and
    indels) 0.584 at the 1st percentile.
-3. Each own leaf is aligned to the circular consensus (fitting alignment, unit costs); at identity ≥ 0.60 its cut
-   is the position aligned to consensus position 0. Every monomer gives one cut however far it is from the consensus.
+3. The phase of the array is a map of its positions onto the circle of template coordinates; the optimal map is the
+   **wrap-around alignment** of the whole array to the infinite periodic template (`periodic.rs`, O(n·L)): one
+   monotone path around the template, a cut wherever it crosses template position 0, one cut per monomer however
+   diverged. A spacer state (0.45 edits per base, between random sequence and a diverged monomer) takes
+   non-template sequence; such stretches become `spacer` leaves. Arrays above 60 kb are aligned in overlapping
+   chunks (the phase is absolute, so the chunks agree).
 
 ### Both experts
 
@@ -391,18 +404,24 @@ D = 32000; Table 5 columns at D = 5000 / 32000):
 
 | | v1.9.1 (= `--no-phase-sync`) | v1.11.0 default |
 |---|---|---|
-| fields with a 108–116-bp unit, pat / mat | 29, 30 / 38, 39 | 31, 31 / 40, 40 |
-| fields with a nested HOR (≥ 300 bp over 108–116 bp), pat / mat | 7, 10 / 5, 8 | 6, 9 / 5, 8 |
-| boundaries within 5 bp of nhmmer, one offset per field, pat / mat | 53.8% / 55.5% | 62.3% / 70.2% |
-| the same with **one offset for all fields** (shared phase), pat / mat | 26.6% / 21.0% | 55.2% / 66.0% |
-| distinct per-field phase offsets, pat / mat | 23 of 30 / 29 of 39 | 5 of 31 / 3 of 40 |
+| fields with a 108–116-bp unit, pat / mat | 29, 30 / 38, 39 | 35, 35 / 48, 48 |
+| fields with a nested HOR (≥ 300 bp over 108–116 bp), pat / mat | 7, 10 / 5, 8 | 9, 12 / 11, 14 |
+| 108–116-bp units as % of nhmmer calls (D = 32000), pat / mat | 119.1 / 104.6 | 100.6 / 91.2 |
+| boundaries within 5 bp of nhmmer, one offset per field, pat / mat | 53.8% / 55.5% | 83.4% / 83.7% |
+| the same with **one offset for all fields** (shared phase), pat / mat | 26.6% / 21.0% | 77.7% / 79.2% |
+| distinct per-field phase offsets, pat / mat | 23 of 30 / 29 of 39 | 4 of 35 / 4 of 48 (19–21 bp) |
 | monomers not placed in the field | 22 / 67 | 0 / 0 |
 
-*A. thaliana*, 58,639 CEN178 reads (c0 = 81×): 75.8% of monomer occurrences fall in forms seen ≥ 41× (v1.9.1:
-62.7%; k-mer expert for every array: 76.6%; the 3.5% of reads below the homogeneity threshold go to the MSA expert,
-which is slightly worse on CEN178 reads); every CEN178 family at one phase (one 178-bp family at +1 bp against the
-179-bp template). Zebra finch panel: 310 arrays to the k-mer expert, 8 to the MSA expert, 111 short-period arrays
-on their own anchor; `--templates` with the written file reproduces the run; 1.5× the `--no-phase-sync` time.
+Fields still without a 108–116-bp unit: the E3 fields, whose 1409-bp unit is a composite (a block of 3–4 113-bp
+monomers in ~1 kb of other sequence, so 1409 is its honest period); short HOR fields whose diverged monomers half
+fall to the spacer against a single family consensus (pat B1); the mat F1 field (482-bp units, not a whole number
+of 112-bp monomers); and a field whose own period is an 11-bp microsatellite.
+
+*A. thaliana*, 58,639 CEN178 reads (c0 = 81×): 76.2% of monomer occurrences fall in forms seen ≥ 41× (v1.9.1:
+62.7%; k-mer expert for every array: 76.6%); 290 reads whose own leaf was a dimer descend to the 178-bp family;
+every CEN178 family at one phase. Zebra finch panel: 305 arrays to the k-mer expert, 6 by descent, 7 to the MSA
+expert, 111 short-period arrays on their own anchor; `--templates` with the written file reproduces the run;
+1.35× the `--no-phase-sync` time.
 
 ## Methods
 
@@ -458,9 +477,10 @@ Options:
 
 - **v1.11.0** routes every array to an expert: short-period repeats keep their own anchor, homogeneous arrays are
   phased by the k-mer expert, and heterogeneous HORs (e.g. the cat 113-bp fields, monomers up to ~45% apart) by a
-  new MSA expert that aligns every monomer, with gaps, to a star-MSA family consensus. On the cat benchmark the
-  fields now share one phase (boundaries within 5 bp of nhmmer with one offset for all fields: 55–66%, v1.9.1:
-  21–27%). Also: partial HOR pieces (`template_hor_partial`), gap units filled with own boundaries (`own_in_gap`),
+  new MSA expert: wrap-around alignment of the whole array to a star-MSA family consensus, with a spacer state
+  and descent to a family monomer when the own decomposition stopped at a HOR. On the cat benchmark the fields
+  share one phase (boundaries within 5 bp of nhmmer with one offset for all fields: 78–79%, v1.9.1: 21–27%) and
+  35 / 48 of 41 / 51 fields reach the 113-bp monomer (v1.9.1: 30 / 39). Also: partial HOR pieces (`template_hor_partial`), gap units filled with own boundaries (`own_in_gap`),
   `mono_period` as the median leaf length, new `.summary.tsv` columns `phase_expert` and `homogeneity`.
 - **v1.10.0** makes family phase the default. On 58,639 *A. thaliana* CEN178 reads every CEN178 family is cut at
   one phase, within 1 bp for 178- vs 179-bp variants (the four phases reported for the first draft are gone), and 76.6% of monomer occurrences fall in forms

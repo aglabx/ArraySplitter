@@ -35,6 +35,7 @@ pub mod constellation;
 pub mod phase_template;
 pub mod align;
 pub mod phase_msa;
+pub mod periodic;
 
 pub use config::{AutocorrParams, PeriodFinder};
 

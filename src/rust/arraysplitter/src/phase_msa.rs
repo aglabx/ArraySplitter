@@ -143,30 +143,138 @@ pub struct MsaCandidate {
     pub support: usize,
 }
 
+/// Up to `k` templates passing `keep`, ranked by shared 11-mers with `seq`
+/// (either strand); when none shares an 11-mer (diverged monomers), by shared
+/// 7-mers, which survive ~45% divergence.
+pub fn shortlist<F: Fn(&PhaseTemplate) -> bool>(seq: &str, set: &TemplateSet, keep: F, k: usize) -> Vec<usize> {
+    let idx: Vec<usize> = set.ranked_where(seq, &keep).iter().take(k).map(|m| m.template_idx).collect();
+    if !idx.is_empty() {
+        return idx;
+    }
+    let mut u7: Vec<u16> = kmer7_codes(seq.as_bytes());
+    u7.extend(kmer7_codes(crate::sequence::get_revcomp(seq).as_bytes()));
+    let mut scored: Vec<(usize, usize)> = (0..set.len())
+        .filter(|&i| keep(&set.templates[i]))
+        .filter_map(|i| {
+            let bits = kmer7_bits(set.templates[i].seq.as_bytes());
+            let n = u7.iter().filter(|&&c| bits[c as usize]).count();
+            if n > 0 { Some((i, n)) } else { None }
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    scored.into_iter().take(k).map(|x| x.0).collect()
+}
+
+/// Minimum support (leaves of the seed array) of an automatic family for it
+/// to be a descent target; templates without `support=` (user-given) qualify.
+pub const DESCENT_MIN_SUPPORT: usize = 5;
+/// The own leaf period must be k template lengths (k >= 2): one unit within
+/// this fraction of the template length.
+pub const DESCENT_MULTIPLE_TOLERANCE: f64 = 0.04;
+/// The sample must align at least this much cheaper per base (in edits) than
+/// the same sample shuffled.
+pub const DESCENT_MIN_GAIN: f64 = 0.08;
+
+fn support_of(t: &PhaseTemplate) -> Option<usize> {
+    t.description.split_whitespace().find_map(|w| w.strip_prefix("support=")).and_then(|v| v.parse().ok())
+}
+
+/// Deterministic shuffle (xorshift, fixed seed): same composition, no order.
+fn shuffled(s: &[u8]) -> Vec<u8> {
+    let mut v = s.to_vec();
+    let mut x: u64 = 0x9E3779B97F4A7C15 ^ s.len() as u64;
+    for i in (1..v.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+    v
+}
+
+/// Descent to a finer level, when the array's own decomposition stopped at
+/// a HOR made of a known family's monomers (a few copies of diverged
+/// monomers). A family template qualifies when
+/// 1. the own leaf period is a whole number k >= 2 of its length (one unit
+///    within 4% of it),
+/// 2. the family is supported (>= 5 leaves of its seed array, or user-given),
+/// 3. a sample window of `seq` (canonical strand) aligns to it, on either
+///    strand, with at least 60% aligned (not spacer), aligned identity >= 0.60,
+///    and a cost per base at least 0.08 below the same window shuffled (a
+///    short template explains anything a little better than chance; the null
+///    measures how much).
+/// The shortest qualifying template wins (the finest level). Returns
+/// (template index, reverse, aligned identity).
+pub fn find_descent(seq: &str, leaf_period: usize, set: &TemplateSet) -> Option<(usize, bool, f64)> {
+    let max_len = leaf_period * 10 / 18;
+    if max_len < 22 || set.is_empty() {
+        return None;
+    }
+    let keep = |t: &PhaseTemplate| {
+        let l = t.len();
+        if l < 22 || l > max_len {
+            return false;
+        }
+        // k units of length l make the own leaf: |P/k - l| <= 4% of l. (For
+        // large k almost any P has such a k; there the null test decides.)
+        let k = ((leaf_period as f64) / (l as f64)).round();
+        if k < 2.0 || ((leaf_period as f64 / k) - l as f64).abs() > DESCENT_MULTIPLE_TOLERANCE * l as f64 {
+            return false;
+        }
+        support_of(t).map_or(true, |n| n >= DESCENT_MIN_SUPPORT)
+    };
+    let cands = shortlist(seq, set, keep, 3);
+    if cands.is_empty() {
+        return None;
+    }
+    let w = seq.len().min(3 * leaf_period + 2 * max_len).min(20_000);
+    let fwd = &seq.as_bytes()[..w];
+    let rc_full = crate::sequence::get_revcomp(seq);
+    let rev = &rc_full.as_bytes()[..w];
+    let null = shuffled(fwd);
+    let mut best: Option<(usize, usize, bool, f64)> = None; // (len, idx, reverse, identity)
+    for i in cands {
+        let t = set.templates[i].seq.as_bytes();
+        let pick = [(false, fwd), (true, rev)]
+            .into_iter()
+            .filter_map(|(r, s)| crate::periodic::wrap_align(s, t).map(|a| (r, a)))
+            .min_by_key(|(_, a)| a.cost);
+        let (r, a) = match pick {
+            Some(p) => p,
+            None => continue,
+        };
+        let cov = 1.0 - a.spacer_bases() as f64 / w as f64;
+        let id = a.aligned_identity();
+        if cov < 0.6 || id < MIN_LEAF_IDENTITY {
+            continue;
+        }
+        let real = a.cost as f64 / 100.0 / w as f64;
+        let null_cost = match crate::periodic::wrap_align(&null, t) {
+            Some(n) => n.cost as f64 / 100.0 / w as f64,
+            None => continue,
+        };
+        if null_cost - real < DESCENT_MIN_GAIN {
+            continue;
+        }
+        let c = (t.len(), i, r, id);
+        let better = match best {
+            None => true,
+            Some(b) => c.0 < b.0 || (c.0 == b.0 && c.3 > b.3),
+        };
+        if better {
+            best = Some(c);
+        }
+    }
+    best.map(|(_, i, r, id)| (i, r, id))
+}
+
 /// Best family for `unit` among templates of compatible length: the 8 with
 /// most shared 11-mers are aligned (all compatible ones when none shares an
 /// 11-mer, as in a heterogeneous HOR), and the highest identity wins (ties:
 /// lower index). Returns (template index, identity, reverse, rotation).
 pub fn best_family(unit: &str, set: &TemplateSet, only_compatible: bool) -> Option<(usize, f64, bool, usize)> {
     let l = unit.len();
-    let keep = |t: &PhaseTemplate| !only_compatible || compatible(l, t.len());
-    let mut idx: Vec<usize> = set.ranked_where(unit, keep).iter().take(8).map(|m| m.template_idx).collect();
-    if idx.is_empty() {
-        // No shared 11-mer (diverged monomers): shortlist by shared 7-mers,
-        // which survive ~45% divergence, instead of aligning every template.
-        let mut u7: Vec<u16> = kmer7_codes(unit.as_bytes());
-        u7.extend(kmer7_codes(crate::sequence::get_revcomp(unit).as_bytes()));
-        let mut scored: Vec<(usize, usize)> = (0..set.len())
-            .filter(|&i| keep(&set.templates[i]))
-            .filter_map(|i| {
-                let bits = kmer7_bits(set.templates[i].seq.as_bytes());
-                let n = u7.iter().filter(|&&c| bits[c as usize]).count();
-                if n > 0 { Some((i, n)) } else { None }
-            })
-            .collect();
-        scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        idx = scored.into_iter().take(8).map(|x| x.0).collect();
-    }
+    let idx = shortlist(unit, set, |t: &PhaseTemplate| !only_compatible || compatible(l, t.len()), 8);
     // Identity of every shortlisted template on both strands without the
     // traceback; the full alignment (for the rotation) only for the best.
     let rc = crate::sequence::get_revcomp(unit);
@@ -434,6 +542,50 @@ mod tests {
         let u = String::from_utf8(unit).unwrap();
         let (i, id, _, _) = best_family(&u, &set, true).unwrap();
         assert_eq!(set.templates[i].id, "true", "identity {:.3}", id);
+    }
+
+    #[test]
+    fn no_descent_to_a_piece_of_the_monomer() {
+        // CEN178-like reads (178-bp monomers, 2% noise) and a 56-bp template
+        // cut from inside the monomer: 178 is not a whole number of 56-bp
+        // units and the piece explains the array no better than chance.
+        let mut rng = Rng(31);
+        let mono = rng.seq(178);
+        let mut arr = Vec::new();
+        for _ in 0..60 {
+            arr.extend(rng.diverge(&mono, 20));
+        }
+        let piece = String::from_utf8(mono[60..116].to_vec()).unwrap();
+        let mut set = TemplateSet::default();
+        set.push(PhaseTemplate::new("piece", &piece, "support=50").unwrap()).unwrap();
+        let s = String::from_utf8(arr).unwrap();
+        assert_eq!(find_descent(&s, 178, &set), None);
+    }
+
+    #[test]
+    fn descent_needs_a_supported_family_and_a_whole_multiple() {
+        // A 13-variant HOR of a 113-bp family (each variant ~30% away), 5 copies.
+        let mut rng = Rng(32);
+        let t = rng.seq(113);
+        let variants: Vec<Vec<u8>> = (0..13).map(|_| rng.diverge(&t, 300)).collect();
+        let mut arr = Vec::new();
+        for _ in 0..5 {
+            for v in &variants {
+                arr.extend(rng.diverge(v, 10));
+            }
+        }
+        let s = String::from_utf8(arr).unwrap();
+        let hor = s.len() / 5;
+        let ts = String::from_utf8(t).unwrap();
+        let mut set = TemplateSet::default();
+        set.push(PhaseTemplate::new("mono", &ts, "support=200").unwrap()).unwrap();
+        assert!(find_descent(&s, hor, &set).is_some(), "13 x 113 ~ {} must descend", hor);
+        // The same family seeded by 3 leaves only is not trusted.
+        let mut weak = TemplateSet::default();
+        weak.push(PhaseTemplate::new("mono", &ts, "seed=x support=3 len=113").unwrap()).unwrap();
+        assert_eq!(find_descent(&s, hor, &weak), None);
+        // A leaf period of 2.5 monomers is not a whole multiple: no descent.
+        assert_eq!(find_descent(&s, 282, &set), None);
     }
 
     #[test]
