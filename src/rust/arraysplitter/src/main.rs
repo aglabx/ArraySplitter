@@ -24,6 +24,7 @@ use arraysplitter_rs::{
     constellation::LevelRegime,
     phase_msa::{best_family, build_msa_templates, extend_msa_templates, find_descent, monomer_centers, place, star_consensus, MsaCandidate, MIN_ARRAY_IDENTITY},
     periodic::{wrap_align_family, Segment},
+    structure::{find_descent_structured, find_mixed, fit_array, Shape, MIXED_MAX_YIELD},
     phase_template::{
         build_templates, fill_gaps_with_own_cuts, layout_from_cuts, layout_from_template, TemplateCandidate, TemplateMatch, TemplateSet,
         DEFAULT_FAMILY_SCORE, DEFAULT_MIN_TEMPLATE_SCORE,
@@ -281,6 +282,16 @@ struct Args {
     /// to 10x time, because the variants come from other arrays.
     #[arg(long, default_value_t = 0)]
     family_variants: usize,
+
+    /// Use the v1.11 experts: one strand, family template only, descent only
+    /// to a whole multiple of the template. By default the structure model
+    /// checks the plain tandem assumptions and routes around them: monomers
+    /// on both strands (inversions), the array's own consensus learned from
+    /// its turns (heterogeneous and subfamily arrays), inserts and composite
+    /// units (spacer), and short-period arrays that also hold a long repeat
+    /// (`mixed`). summary.tsv column `structure` lists what was found.
+    #[arg(long)]
+    no_structure: bool,
 }
 
 /// How family templates are matched and how cuts are placed.
@@ -304,7 +315,15 @@ struct PhaseConfig {
     min_period: usize,
     /// Router: arrays with homogeneity below this go to the msa expert.
     route_homogeneity: f64,
+    /// Structure model (default) or the v1.11 experts (`--no-structure`).
+    structure: bool,
 }
+
+/// k-mer expert arrays whose other-strand template 11-mers reach this share
+/// of all template hits (and [`INVERSION_MIN_HITS`]) hold an inverted block:
+/// they are cut by the two-strand structure model instead.
+const INVERSION_MIN_SHARE: f64 = 0.05;
+const INVERSION_MIN_HITS: usize = 20;
 
 /// Input record for workers
 struct InputRecord {
@@ -358,6 +377,10 @@ struct OutputRecord {
     phase_expert: String,
     /// Router input: fraction of the array's 11-mers in its own medoid monomer.
     homogeneity: Option<f64>,
+    /// Structure found by the structure model (`structure` column): comma
+    /// list of inversion, inserts:N, self_trained, composite, mixed, or
+    /// tandem; `-` when the array was not cut by it.
+    structure: String,
 }
 
 /// Own-anchor decomposition: (pieces, cut_sequence, period, autocorr_period,
@@ -633,6 +656,33 @@ fn split_spacers(leaves: Vec<arraysplitter_rs::PhasedLeaf>, spacers: &[(usize, u
     out
 }
 
+/// Split every leaf with source `which` at the cuts strictly inside it; the
+/// pieces get source `to` (a spacer of a mixed array, cut by its own short
+/// period). `cuts` must be sorted.
+fn split_at_own_cuts(leaves: Vec<arraysplitter_rs::PhasedLeaf>, which: &str, to: &str, cuts: &[usize], working: &str) -> Vec<arraysplitter_rs::PhasedLeaf> {
+    let mut out = Vec::with_capacity(leaves.len());
+    for leaf in leaves {
+        let (s, e) = (leaf.start, leaf.start + leaf.seq.len());
+        if leaf.source != which {
+            out.push(leaf);
+            continue;
+        }
+        let lo = cuts.partition_point(|&c| c <= s);
+        let hi = cuts.partition_point(|&c| c < e);
+        if lo >= hi {
+            out.push(leaf);
+            continue;
+        }
+        let mut bounds = vec![s];
+        bounds.extend_from_slice(&cuts[lo..hi]);
+        bounds.push(e);
+        for w in bounds.windows(2) {
+            out.push(arraysplitter_rs::PhasedLeaf { parent: leaf.parent, start: w[0], seq: working[w[0]..w[1]].to_string(), source: to.to_string() });
+        }
+    }
+    out
+}
+
 /// Median leaf length of the array's own decomposition (recursive descent of
 /// its monomer pieces), the same value process_array reports as mono_period.
 /// 0 when there are no leaves. Used to restrict templates to the array's own
@@ -688,6 +738,10 @@ fn process_array(
     let mut expert: &'static str = "-";
     let mut homogeneity_out: Option<f64> = None;
     let mut expert_model = PhaseModel::Kmer;
+    let mut structure_out = "-".to_string();
+    // Structure model: median length of its complete turns (the monomer
+    // period; spacer and partial pieces are not monomers).
+    let mut turn_period: Option<usize> = None;
     let matched = match phase {
         None => None,
         Some(p) => {
@@ -736,9 +790,23 @@ fn process_array(
                 unmatched = Some(("no_template_match", 0.0));
                 None
             } else if leaf_period < p.min_period {
-                expert = "short_period";
-                unmatched = Some(("short_period", 0.0));
-                None
+                match if p.structure { find_mixed(&canonical, p.min_period, &p.templates) } else { None } {
+                    Some((i, rev, y)) => {
+                        // A long repeat inside a short-period array: the
+                        // family cuts its monomers, the own short period the
+                        // rest. Nearly all in turns: the short period was
+                        // spurious and the array is the long repeat.
+                        expert = if y > MIXED_MAX_YIELD { "short_to_long" } else { "mixed" };
+                        expert_model = PhaseModel::Msa;
+                        let t = &p.templates.templates[i];
+                        Some((p, TemplateMatch { template_idx: i, reverse: rev != canonical_reversed, score: t.len() as f64 / leaf_period as f64 }))
+                    }
+                    None => {
+                        expert = "short_period";
+                        unmatched = Some(("short_period", 0.0));
+                        None
+                    }
+                }
             } else {
                 let (leaf_het, homog) = match cached {
                     Some(c) => (c.leaf_heterogeneous, c.homogeneity),
@@ -761,10 +829,12 @@ fn process_array(
                 // Descent first: a shorter family that explains the array cuts
                 // it at a finer level (a HOR whose own decomposition stopped at
                 // the HOR, cut into the family's monomers).
-                let descent = if p.model == PhaseModel::Router {
-                    find_descent(&canonical, leaf_period, &p.templates)
-                } else {
+                let descent = if p.model != PhaseModel::Router {
                     None
+                } else if p.structure {
+                    find_descent_structured(&canonical, leaf_period, &p.templates).map(|d| (d.template_idx, d.reverse, d.turn_yield))
+                } else {
+                    find_descent(&canonical, leaf_period, &p.templates)
                 };
                 let outcome = match (descent, first) {
                     (Some((i, rev, id)), _) => {
@@ -777,8 +847,17 @@ fn process_array(
                     }
                     (None, _) => match try_kmer() {
                         Ok(m) => {
-                            expert = "kmer";
-                            Ok((m, PhaseModel::Kmer))
+                            // An inverted block: the k-mer lattice is one strand.
+                            let t = &p.templates.templates[m.template_idx];
+                            let (this, other) = t.strand_hits(array_upper.as_bytes());
+                            let (on, off) = if m.reverse { (other, this) } else { (this, other) };
+                            if p.structure && off >= INVERSION_MIN_HITS && off as f64 >= INVERSION_MIN_SHARE * (on + off) as f64 {
+                                expert = "kmer_inverted";
+                                Ok((m, PhaseModel::Msa))
+                            } else {
+                                expert = "kmer";
+                                Ok((m, PhaseModel::Kmer))
+                            }
                         }
                         Err(e) if p.model == PhaseModel::Router => {
                             // Homogeneous by the v1.9 router, but no template
@@ -835,6 +914,48 @@ fn process_array(
             let template = &p.templates.templates[m.template_idx];
             let mut layout = match expert_model {
                 PhaseModel::Kmer | PhaseModel::Router => layout_from_template(&working_array, &decomposition, period, template),
+                PhaseModel::Msa if p.structure => {
+                    // Structure model: both strands, the array's own consensus
+                    // learned from its turns, spacer for non-monomer sequence.
+                    let t = template.seq.as_bytes();
+                    match fit_array(working_array.as_bytes(), &template.all_variants(), &arraysplitter_rs::periodic::DEFAULT_COSTS) {
+                        Some(f) => {
+                            let wa = &f.alignment;
+                            let mut lay = layout_from_cuts(&working_array, &decomposition, period, template.len(), wa.cuts.clone(), |s: &[u8]| {
+                                place(s, t).map_or(0.0, |x| x.identity)
+                            });
+                            let spacers: Vec<(usize, usize)> = wa.segments.iter().filter_map(|g| match g {
+                                Segment::Spacer { start, end } if end - start >= template.len() / 2 => Some((*start, *end)),
+                                _ => None,
+                            }).collect();
+                            lay.leaves = split_spacers(std::mem::take(&mut lay.leaves), &spacers, &working_array);
+                            // Complete turns on the reverse strand.
+                            let rev: std::collections::HashSet<(usize, usize)> = wa.turns.iter()
+                                .filter(|x| f.reverse(x.cycle)).map(|x| (x.start, x.end)).collect();
+                            for leaf in lay.leaves.iter_mut() {
+                                if rev.contains(&(leaf.start, leaf.start + leaf.seq.len())) {
+                                    leaf.source = format!("{}_rc", leaf.source);
+                                }
+                            }
+                            if expert == "mixed" || expert == "short_to_long" {
+                                // The rest of a mixed array: its own short period.
+                                let own_cuts = own_leaf_cuts(&decomposition, &monomer_sources, period, method, autocorr_params);
+                                lay.leaves = split_at_own_cuts(std::mem::take(&mut lay.leaves), "spacer", "own_in_spacer", &own_cuts, &working_array);
+                            }
+                            let mut flags = Shape::of(&f, working_array.len(), template.len()).flags();
+                            if expert == "mixed" {
+                                flags.retain(|x| x != "tandem");
+                                flags.push("mixed".to_string());
+                            }
+                            structure_out = flags.join(",");
+                            let mut tl: Vec<usize> = wa.turns.iter().map(|x| x.end - x.start).collect();
+                            tl.sort_unstable();
+                            turn_period = tl.get(tl.len() / 2).copied();
+                            lay
+                        }
+                        None => layout_from_template(&working_array, &decomposition, period, template),
+                    }
+                }
                 PhaseModel::Msa => {
                     // The whole array is aligned to the periodic template (wrap-around
                     // DP): a cut wherever the path crosses template position 0,
@@ -987,7 +1108,7 @@ fn process_array(
             .collect()
     };
 
-    let recursive_result = if let Some(leaves) = &template_leaves {
+    let mut recursive_result = if let Some(leaves) = &template_leaves {
         // The template defines the leaf unit: no recursive descent.
         let leaf_period = phase
             .zip(matched)
@@ -1014,6 +1135,10 @@ fn process_array(
             period_classes: "-".to_string(),
         }
     };
+
+    if let Some(p) = turn_period {
+        recursive_result.median_period = p;
+    }
 
     // Build MonomerOutput vec
     let monomers: Vec<MonomerOutput> = decomposition.into_iter().enumerate().map(|(i, seq)| {
@@ -1064,6 +1189,7 @@ fn process_array(
         template_score,
         phase_expert: expert.to_string(),
         homogeneity: homogeneity_out,
+        structure: structure_out,
     }
 }
 
@@ -1739,7 +1865,7 @@ fn writer_thread(
     writeln!(fw_monomers, "array_id\ttype\tidx\tlength\tsource\ted_tmpl\ted_prev\ted_next\tperiod\tautocorr\tn_expected\ted_per_bp\tcv\tcut_sequence\torientation\tparent_idx\tsequence\tparent_level").unwrap();
 
     // Summary TSV header (one row per array with HOR and monomer statistics + consensus)
-    writeln!(fw_summary, "array_id\tarray_length\torientation\tmethod\thor_period\thor_autocorr\thor_n_monomers\thor_mean_ed_tmpl\thor_mean_ed_prev\thor_cv\thor_consensus\thor_iupac\thor_quality\tmono_period\tmono_autocorr\tmono_n_monomers\tmono_mean_ed_tmpl\tmono_mean_ed_prev\tmono_cv\tmono_consensus\tmono_iupac\tmono_quality\tcut_sequence\tperiod_classes\tstatus\tfamily_id\tphase_source\ttemplate_score\tphase_expert\thomogeneity").unwrap();
+    writeln!(fw_summary, "array_id\tarray_length\torientation\tmethod\thor_period\thor_autocorr\thor_n_monomers\thor_mean_ed_tmpl\thor_mean_ed_prev\thor_cv\thor_consensus\thor_iupac\thor_quality\tmono_period\tmono_autocorr\tmono_n_monomers\tmono_mean_ed_tmpl\tmono_mean_ed_prev\tmono_cv\tmono_consensus\tmono_iupac\tmono_quality\tcut_sequence\tperiod_classes\tstatus\tfamily_id\tphase_source\ttemplate_score\tphase_expert\thomogeneity\tstructure").unwrap();
 
     let mut processed = 0;
     let mut finished_workers = 0;
@@ -2018,7 +2144,7 @@ fn writer_thread(
                     *expert_counts.entry(result.phase_expert.clone()).or_insert(0) += 1;
 
                     writeln!(
-                        fw_summary, "{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        fw_summary, "{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         result.header,
                         result.array_len,
                         orientation,
@@ -2049,6 +2175,7 @@ fn writer_thread(
                         template_score_str,
                         result.phase_expert,
                         result.homogeneity.map(|v| format!("{:.4}", v)).unwrap_or_else(|| "-".to_string()),
+                        result.structure,
                     ).unwrap();
                 }
 
@@ -2059,6 +2186,9 @@ fn writer_thread(
                 );
                 if templates_active {
                     header_info.push_str(&format!(" family={} phase={} expert={}", result.family_id, result.phase_source, result.phase_expert));
+                    if result.structure != "-" {
+                        header_info.push_str(&format!(" structure={}", result.structure));
+                    }
                 }
                 writeln!(fw, ">{}", header_info).unwrap();
                 let seqs: Vec<&str> = result.monomers.iter().map(|m| m.sequence.as_str()).collect();
@@ -2351,7 +2481,7 @@ fn main() {
         match TemplateSet::from_fasta(path) {
             Ok(set) => {
                 log_info!("Templates: {} families from {}", set.len(), path);
-                Some(Arc::new(PhaseConfig { templates: set, min_score: args.template_min_score, model: phase_model, min_period: args.phase_min_period, route_homogeneity: args.router_homogeneity }))
+                Some(Arc::new(PhaseConfig { templates: set, min_score: args.template_min_score, model: phase_model, min_period: args.phase_min_period, route_homogeneity: args.router_homogeneity, structure: !args.no_structure }))
             }
             Err(e) => {
                 eprintln!("Error: {}", e);
@@ -2410,7 +2540,7 @@ fn main() {
             std::process::exit(1);
         }
         log_info!("Phase sync: {} families written to {} (reuse with --templates)", set.len(), templates_path);
-        Some(Arc::new(PhaseConfig { templates: set, min_score: args.template_min_score, model: phase_model, min_period: args.phase_min_period, route_homogeneity: args.router_homogeneity }))
+        Some(Arc::new(PhaseConfig { templates: set, min_score: args.template_min_score, model: phase_model, min_period: args.phase_min_period, route_homogeneity: args.router_homogeneity, structure: !args.no_structure }))
     } else {
         None
     };

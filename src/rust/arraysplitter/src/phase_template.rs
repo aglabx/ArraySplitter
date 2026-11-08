@@ -176,6 +176,23 @@ impl PhaseTemplate {
         &self.seq[..TEMPLATE_K.min(self.seq.len())]
     }
 
+    /// 11-mers of `seq` found in the template, and 11-mers of its reverse
+    /// complement found in it: (this strand, other strand). A block of the
+    /// array inverted relative to the template shows up as other-strand hits.
+    pub fn strand_hits(&self, seq: &[u8]) -> (usize, usize) {
+        let count = |s: &[u8]| {
+            let mut n = 0usize;
+            for_each_kmer(s, TEMPLATE_K, |_, code| {
+                if self.kmer_pos.contains_key(&code) {
+                    n += 1;
+                }
+            });
+            n
+        };
+        let rc = crate::sequence::get_revcomp(&String::from_utf8_lossy(seq));
+        (count(seq), count(rc.as_bytes()))
+    }
+
     /// Positions in `seq` (oriented to the template strand) that correspond to
     /// template position 0, sorted. Values are in `0..=seq.len()`.
     ///

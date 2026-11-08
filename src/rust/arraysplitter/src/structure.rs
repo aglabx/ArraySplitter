@@ -16,8 +16,9 @@
 //!
 //! Identical monomers are the special case of one type.
 
-use crate::periodic::{wrap_align_two_strands, Costs, WrapAlignment};
-use crate::phase_msa::star_consensus;
+use crate::periodic::{wrap_align_two_strands, Costs, Segment, WrapAlignment, DEFAULT_COSTS};
+use crate::phase_msa::{shortlist, shuffled, star_consensus, support_of, DESCENT_MIN_SUPPORT};
+use crate::phase_template::{PhaseTemplate, TemplateSet};
 use crate::sequence::get_revcomp;
 
 /// Most monomer types learned for one array.
@@ -80,7 +81,10 @@ fn offset_types(offsets: &[usize], p: usize, tol: usize) -> Vec<usize> {
 
 /// Consensus variants of the array's own complete turns of alignment `a`
 /// (`n_fwd` forward-strand variants; cycles from `n_fwd` on are the reverse
-/// strand). Largest types first, at most [`MAX_TYPES`].
+/// strand). Largest types first, at most [`MAX_TYPES`]. A consensus outside
+/// 0.8-1.25x the template length `l` is dropped: the column majority of
+/// turns that do not share coordinates keeps few columns, and such a short
+/// cycle aligns to anything (EM collapse).
 pub fn learn_types(seq: &[u8], a: &WrapAlignment, n_fwd: usize, hor_period: Option<usize>, l: usize) -> Vec<Vec<u8>> {
     if a.turns.is_empty() {
         return Vec::new();
@@ -113,6 +117,7 @@ pub fn learn_types(seq: &[u8], a: &WrapAlignment, n_fwd: usize, hor_period: Opti
             let sample: Vec<&str> = g.iter().step_by(step).take(TURNS_PER_TYPE).copied().collect();
             star_consensus(&sample).map(|c| c.into_bytes())
         })
+        .filter(|c| c.len() * 5 >= l * 4 && c.len() * 4 <= l * 5)
         .collect()
 }
 
@@ -141,6 +146,249 @@ pub fn fit_self_trained(seq: &[u8], given: &[&[u8]], hor_period: Option<usize>, 
     }
     Some(best)
 }
+
+/// Longest window the types are learned on (the whole array is then aligned
+/// to given + learned variants).
+pub const LEARN_WINDOW: usize = 60_000;
+/// EM rounds when cutting an array.
+pub const ROUNDS: usize = 2;
+
+/// [`fit_self_trained`] for a whole array: types are learned on its central
+/// [`LEARN_WINDOW`] bases, then the array is aligned to given + learned.
+pub fn fit_array(seq: &[u8], given: &[&[u8]], costs: &Costs) -> Option<Fitted> {
+    if seq.len() <= LEARN_WINDOW {
+        return fit_self_trained(seq, given, None, ROUNDS, costs);
+    }
+    let a = (seq.len() - LEARN_WINDOW) / 2;
+    let w = fit_self_trained(&seq[a..a + LEARN_WINDOW], given, None, ROUNDS, costs)?;
+    Some(Fitted { alignment: align(seq, &w.variants, costs)?, variants: w.variants, n_given: w.n_given, rounds: w.rounds })
+}
+
+/// What the fitted model says about the array's structure (the assumptions
+/// of the plain tandem model it checks).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Shape {
+    /// Complete turns on the template strand and on the reverse strand.
+    pub turns_fwd: usize,
+    pub turns_rev: usize,
+    /// Spacer stretches of at least half a monomer between aligned stretches
+    /// (inserts of non-monomer sequence).
+    pub inserts: usize,
+    /// Share of the array in the spacer state.
+    pub spacer_frac: f64,
+    /// The array's own consensus was learned and kept.
+    pub self_trained: bool,
+}
+
+impl Shape {
+    pub fn of(f: &Fitted, n: usize, l: usize) -> Shape {
+        let a = &f.alignment;
+        let turns_rev = a.turns.iter().filter(|t| f.reverse(t.cycle)).count();
+        let segs = &a.segments;
+        let inserts = (1..segs.len().saturating_sub(1))
+            .filter(|&k| matches!(segs[k], Segment::Spacer { start, end } if (end - start) * 2 >= l))
+            .count();
+        Shape {
+            turns_fwd: a.turns.len() - turns_rev,
+            turns_rev,
+            inserts,
+            spacer_frac: if n == 0 { 0.0 } else { a.spacer_bases() as f64 / n as f64 },
+            self_trained: f.rounds > 0,
+        }
+    }
+
+    /// Comma-separated violations of the plain tandem model: `inversion`
+    /// (at least 2 complete turns on each strand), `inserts:N`, `composite`
+    /// (at least [`1 - COMPOSITE_COVERAGE`](COMPOSITE_COVERAGE) of the array
+    /// in spacer, in at least 2 inserts: units of monomer blocks and other
+    /// sequence), `self_trained`; `tandem` when none.
+    pub fn flags(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if self.turns_fwd.min(self.turns_rev) >= 2 {
+            v.push("inversion".to_string());
+        }
+        if self.inserts > 0 {
+            v.push(format!("inserts:{}", self.inserts));
+        }
+        if self.inserts >= 2 && self.spacer_frac >= 1.0 - COMPOSITE_COVERAGE {
+            v.push("composite".to_string());
+        }
+        if self.self_trained {
+            v.push("self_trained".to_string());
+        }
+        if v.is_empty() {
+            v.push("tandem".to_string());
+        }
+        v
+    }
+}
+
+/// Bases in complete turns.
+fn turn_bases(a: &WrapAlignment) -> usize {
+    a.turns.iter().map(|t| t.end - t.start).sum()
+}
+
+/// Significance of a fitted model: (turn bases of `seq`, turn bases of `seq`
+/// shuffled and aligned to the same variants). A shuffled array gives no
+/// complete turn at the spacer price, so a real one with many is the
+/// family's repeat, whatever its divergence.
+pub fn turn_yield(seq: &[u8], f: &Fitted, costs: &Costs) -> Option<(usize, usize)> {
+    let null = align(&shuffled(seq), &f.variants, costs)?;
+    Some((turn_bases(&f.alignment), turn_bases(&null)))
+}
+
+/// Least share of a sample in complete turns for a family to explain it.
+pub const MIN_TURN_YIELD: f64 = 0.25;
+/// Most turn bases of the shuffled sample, relative to the real sample.
+pub const MAX_NULL_YIELD_RATIO: f64 = 0.05;
+/// Fewest complete turns in a sample.
+pub const MIN_TURNS: usize = 4;
+/// A descent needs at least this share of its complete turns to touch
+/// another turn (one ends where the next starts): the unit is a repeat of
+/// the family's monomer, not one copy of a fragment of it plus spacer (a
+/// 269-bp piece of the 498-bp *A. thaliana* 5S rDNA unit gives one turn per
+/// unit, each followed by spacer).
+pub const MIN_CHAINED: f64 = 0.5;
+
+/// Share of complete turns that share a boundary with another turn.
+fn chained_share(a: &WrapAlignment) -> f64 {
+    let t = &a.turns;
+    if t.is_empty() {
+        return 0.0;
+    }
+    let n = (0..t.len())
+        .filter(|&k| (k > 0 && t[k - 1].end == t[k].start) || (k + 1 < t.len() && t[k].end == t[k + 1].start))
+        .count();
+    n as f64 / t.len() as f64
+}
+/// Below this aligned share (and with at least 2 inserts) an array is
+/// `composite`: units of monomer blocks and non-monomer sequence.
+pub const COMPOSITE_COVERAGE: f64 = 0.6;
+
+/// A family that explains an array at a finer level than its own leaves.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Descent {
+    pub template_idx: usize,
+    /// Most turn bases are on the reverse strand of `seq`.
+    pub reverse: bool,
+    /// Share of the sample in complete turns.
+    pub turn_yield: f64,
+}
+
+/// Does family `t` explain `sample`? Two strands, own consensus learned
+/// (one round), turn-yield test against the shuffled sample. Returns (turn
+/// yield, mostly reverse).
+fn explains(sample: &[u8], t: &PhaseTemplate, rounds: usize) -> Option<(f64, bool)> {
+    let mix = t.all_variants();
+    let f = fit_self_trained(sample, &mix, None, rounds, &DEFAULT_COSTS)?;
+    if f.alignment.turns.len() < MIN_TURNS || chained_share(&f.alignment) < MIN_CHAINED {
+        return None;
+    }
+    let (real, null) = turn_yield(sample, &f, &DEFAULT_COSTS)?;
+    let y = real as f64 / sample.len() as f64;
+    if y < MIN_TURN_YIELD || null as f64 > MAX_NULL_YIELD_RATIO * real as f64 {
+        return None;
+    }
+    let rev: usize = f.alignment.turns.iter().filter(|x| f.reverse(x.cycle)).map(|x| x.end - x.start).sum();
+    Some((y, rev * 2 > real))
+}
+
+/// Descent by the structure model: a family of length L with
+/// 22 <= L <= P/1.8 (P = own leaf period), supported by >= 5 leaves (or
+/// user-given), whose complete turns cover >= 25% of a sample of three own
+/// periods, mostly follow one another ([`MIN_CHAINED`]), and are (almost)
+/// absent from the shuffled sample. P need not be a
+/// multiple of L: a unit of k monomers plus non-monomer sequence (a
+/// composite unit) qualifies. The shortest qualifying family wins.
+pub fn find_descent_structured(seq: &str, leaf_period: usize, set: &TemplateSet) -> Option<Descent> {
+    let max_len = leaf_period * 10 / 18;
+    if max_len < 22 || set.is_empty() {
+        return None;
+    }
+    let keep = |t: &PhaseTemplate| {
+        let l = t.len();
+        l >= 22 && l <= max_len && support_of(t).map_or(true, |n| n >= DESCENT_MIN_SUPPORT)
+    };
+    let cands = shortlist(seq, set, keep, 3);
+    let w = seq.len().min(3 * leaf_period + 2 * max_len).min(20_000);
+    let sample = &seq.as_bytes()[..w];
+    let mut best: Option<(usize, Descent)> = None;
+    for i in cands {
+        let t = &set.templates[i];
+        let Some((y, reverse)) = explains(sample, t, 1) else { continue };
+        let d = Descent { template_idx: i, reverse, turn_yield: y };
+        let better = match &best {
+            None => true,
+            Some((l, b)) => t.len() < *l || (t.len() == *l && y > b.turn_yield),
+        };
+        if better {
+            best = Some((t.len(), d));
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// Sample of a long array for the routing tests: the whole array up to
+/// [`LEARN_WINDOW`], else three 20-kb windows (start, middle, end) joined.
+fn routing_sample(seq: &[u8]) -> Vec<u8> {
+    if seq.len() <= LEARN_WINDOW {
+        return seq.to_vec();
+    }
+    let w = LEARN_WINDOW / 3;
+    let mid = (seq.len() - w) / 2;
+    let mut out = Vec::with_capacity(3 * w);
+    for a in [0, mid, seq.len() - w] {
+        out.extend_from_slice(&seq[a..a + w]);
+    }
+    out
+}
+
+/// A short-period array (own leaf < `min_period`) that holds a long repeat:
+/// a family of length >= `min_period` (supported, see
+/// [`find_descent_structured`]) whose two-strand alignment gives at least
+/// [`MIN_TURNS`] complete turns on a sample of the array ([`routing_sample`]),
+/// mostly following one another ([`MIN_CHAINED`]), and (almost) none on the
+/// sample shuffled. The family cuts its monomers;
+/// the rest stays spacer, cut by the array's own short period. Returns
+/// (template index, reverse, share of the sample in turns).
+pub fn find_mixed(seq: &str, min_period: usize, set: &TemplateSet) -> Option<(usize, bool, f64)> {
+    let keep = |t: &PhaseTemplate| t.len() >= min_period && support_of(t).map_or(true, |n| n >= DESCENT_MIN_SUPPORT);
+    // Shared 11-mers only (no 7-mer fallback): most short-period arrays hold
+    // no long repeat, and every array shares 7-mers with some template.
+    let cands: Vec<usize> = set.ranked_where(seq, &keep).iter().filter(|m| m.score >= MIXED_MIN_SCORE).take(2).map(|m| m.template_idx).collect();
+    if cands.is_empty() {
+        return None;
+    }
+    let sample = routing_sample(seq.as_bytes());
+    let null = shuffled(&sample);
+    let mut best: Option<(usize, usize, bool)> = None; // (turn bases, idx, reverse)
+    for i in cands {
+        let t = &set.templates[i];
+        let mix = t.all_variants();
+        let a = match wrap_align_two_strands(&sample, &mix, &DEFAULT_COSTS) {
+            Some(a) if a.turns.len() >= MIN_TURNS && chained_share(&a) >= MIN_CHAINED => a,
+            _ => continue,
+        };
+        let real = turn_bases(&a);
+        let Some(n) = wrap_align_two_strands(&null, &mix, &DEFAULT_COSTS) else { continue };
+        if real < MIN_TURNS * t.len() || turn_bases(&n) as f64 > MAX_NULL_YIELD_RATIO * real as f64 {
+            continue;
+        }
+        let rev: usize = a.turns.iter().filter(|x| x.cycle >= mix.len()).map(|x| x.end - x.start).sum();
+        if best.map_or(true, |b| real > b.0) {
+            best = Some((real, i, rev * 2 > real));
+        }
+    }
+    best.map(|b| (b.1, b.2, b.0 as f64 / sample.len() as f64))
+}
+
+/// Fewest share of a short-period array's 11-mers in a long family for the
+/// mixed test to run.
+pub const MIXED_MIN_SCORE: f64 = 0.01;
+
+/// Above this share in turns a short-period array is the long repeat
+/// itself (its own decomposition found a spurious short period), not mixed.
+pub const MIXED_MAX_YIELD: f64 = 0.8;
 
 #[cfg(test)]
 mod tests {
@@ -233,6 +481,48 @@ mod tests {
             }
         }
         assert!(bootstrapped >= 3, "only {} of 6 seeds give the family template 3 turns", bootstrapped);
+    }
+
+    #[test]
+    fn learned_type_far_from_template_length_is_dropped() {
+        // Ten identical 20-bp turns: their consensus is 20 bp, far from the
+        // 113-bp template, and must not become a cycle (EM collapse).
+        let unit = b"ACGTTGCAAGCTTAGGCATC";
+        let s: Vec<u8> = unit.iter().cycle().take(200).copied().collect();
+        let turns: Vec<crate::periodic::Turn> = (0..10).map(|k| crate::periodic::Turn { start: 20 * k, end: 20 * k + 20, cycle: 0, edits: 0 }).collect();
+        let a = WrapAlignment { cuts: (1..10).map(|k| 20 * k).collect(), turn_variant: vec![0; 9], turns, segments: Vec::new(), cost: 0 };
+        assert!(learn_types(&s, &a, 1, None, 113).is_empty());
+        assert_eq!(learn_types(&s, &a, 1, None, 20).len(), 1, "a 20-bp template keeps its 20-bp type");
+    }
+
+    #[test]
+    fn descent_needs_repeats_of_the_monomer_not_a_fragment_of_the_unit() {
+        let mut rng = Rng(31);
+        // A 498-bp unit, 30 copies 3% apart; the family is 269 bp of it
+        // (A. thaliana 5S rDNA and fam26): one turn per unit, then spacer.
+        let unit = rng.seq(498);
+        let mut s = Vec::new();
+        for _ in 0..30 {
+            s.extend(rng.mutate(&unit, 3));
+        }
+        let frag = String::from_utf8(unit[10..279].to_vec()).unwrap();
+        let set = TemplateSet::new(vec![PhaseTemplate::new("frag", &frag, "support=50").unwrap()]).unwrap();
+        // Own leaf of two units (996 bp): the sample holds 8 units, so 8 turns.
+        assert_eq!(find_descent_structured(&String::from_utf8(s).unwrap(), 996, &set), None);
+        // A 4-monomer HOR of one 113-bp family (types 30% apart), 30 copies:
+        // the family monomer is a descent.
+        let m = rng.seq(113);
+        let types: Vec<Vec<u8>> = (0..4).map(|_| rng.mutate(&m, 30)).collect();
+        let mut h = Vec::new();
+        for _ in 0..30 {
+            for ty in &types {
+                h.extend(rng.mutate(ty, 3));
+            }
+        }
+        let set = TemplateSet::new(vec![PhaseTemplate::new("mono", &String::from_utf8(m).unwrap(), "support=50").unwrap()]).unwrap();
+        let d = find_descent_structured(&String::from_utf8(h).unwrap(), 452, &set).expect("HOR of the family monomer must descend");
+        assert_eq!(d.template_idx, 0);
+        assert!(!d.reverse);
     }
 
     #[test]

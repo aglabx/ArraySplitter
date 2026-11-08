@@ -252,12 +252,12 @@ pub const DESCENT_MULTIPLE_TOLERANCE: f64 = 0.04;
 /// the same sample shuffled.
 pub const DESCENT_MIN_GAIN: f64 = 0.08;
 
-fn support_of(t: &PhaseTemplate) -> Option<usize> {
+pub(crate) fn support_of(t: &PhaseTemplate) -> Option<usize> {
     t.description.split_whitespace().find_map(|w| w.strip_prefix("support=")).and_then(|v| v.parse().ok())
 }
 
 /// Deterministic shuffle (xorshift, fixed seed): same composition, no order.
-fn shuffled(s: &[u8]) -> Vec<u8> {
+pub(crate) fn shuffled(s: &[u8]) -> Vec<u8> {
     let mut v = s.to_vec();
     let mut x: u64 = 0x9E3779B97F4A7C15 ^ s.len() as u64;
     for i in (1..v.len()).rev() {
