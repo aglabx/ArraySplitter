@@ -417,13 +417,19 @@ fn cli_mixed_array_cuts_the_long_repeat_and_its_own_short_period() {
     }
     let fa = dir.join("mixed.fa");
     fs::write(&fa, format!(">mixed\n{}\n", String::from_utf8(arr.clone()).unwrap())).unwrap();
+    // A dimer template of the same monomer shares more 11-mers; the monomer
+    // family must still win (A. thaliana CEN178 reads and the 355-bp family).
     let tmpl = dir.join("t.fa");
-    fs::write(&tmpl, format!(">mono\n{}\n", String::from_utf8(t).unwrap())).unwrap();
+    let mut second = t.clone();
+    rng.mutate(&mut second, 50);
+    let (ts, t2) = (String::from_utf8(t).unwrap(), String::from_utf8(second).unwrap());
+    fs::write(&tmpl, format!(">dimer\n{}{}\n>mono\n{}\n", ts, t2, ts)).unwrap();
     let prefix = dir.join("out");
     let out = run(&["-i", fa.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "-t", "1", "--templates", tmpl.to_str().unwrap()]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let row = &read_tsv(&prefix.with_extension("summary.tsv"))[0];
     assert_eq!(row["phase_expert"], "mixed", "{:?}", row);
+    assert_eq!(row["family_id"], "mono", "the monomer family, not the dimer");
     assert!(row["structure"].split(',').any(|f| f == "mixed"), "structure {:?}", row["structure"]);
     let mp: usize = row["mono_period"].parse().unwrap();
     assert!((170..=186).contains(&mp), "mono_period {} must be the long repeat's", mp);

@@ -349,19 +349,23 @@ fn routing_sample(seq: &[u8]) -> Vec<u8> {
 /// [`MIN_TURNS`] complete turns on a sample of the array ([`routing_sample`]),
 /// mostly following one another ([`MIN_CHAINED`]), and (almost) none on the
 /// sample shuffled. The family cuts its monomers;
-/// the rest stays spacer, cut by the array's own short period. Returns
+/// the rest stays spacer, cut by the array's own short period. Of the four
+/// families sharing most 11-mers, the shortest qualifying one wins. Returns
 /// (template index, reverse, share of the sample in turns).
 pub fn find_mixed(seq: &str, min_period: usize, set: &TemplateSet) -> Option<(usize, bool, f64)> {
     let keep = |t: &PhaseTemplate| t.len() >= min_period && support_of(t).map_or(true, |n| n >= DESCENT_MIN_SUPPORT);
     // Shared 11-mers only (no 7-mer fallback): most short-period arrays hold
     // no long repeat, and every array shares 7-mers with some template.
-    let cands: Vec<usize> = set.ranked_where(seq, &keep).iter().filter(|m| m.score >= MIXED_MIN_SCORE).take(2).map(|m| m.template_idx).collect();
+    let cands: Vec<usize> = set.ranked_where(seq, &keep).iter().filter(|m| m.score >= MIXED_MIN_SCORE).take(4).map(|m| m.template_idx).collect();
     if cands.is_empty() {
         return None;
     }
     let sample = routing_sample(seq.as_bytes());
     let null = shuffled(&sample);
-    let mut best: Option<(usize, usize, bool)> = None; // (turn bases, idx, reverse)
+    // (template length, turn bases, idx, reverse): the shortest qualifying
+    // family wins, as in descent (a dimer template of the same monomer shares
+    // more 11-mers and gives as many turn bases).
+    let mut best: Option<(usize, usize, usize, bool)> = None;
     for i in cands {
         let t = &set.templates[i];
         let mix = t.all_variants();
@@ -375,11 +379,11 @@ pub fn find_mixed(seq: &str, min_period: usize, set: &TemplateSet) -> Option<(us
             continue;
         }
         let rev: usize = a.turns.iter().filter(|x| x.cycle >= mix.len()).map(|x| x.end - x.start).sum();
-        if best.map_or(true, |b| real > b.0) {
-            best = Some((real, i, rev * 2 > real));
+        if best.map_or(true, |b| t.len() < b.0 || (t.len() == b.0 && real > b.1)) {
+            best = Some((t.len(), real, i, rev * 2 > real));
         }
     }
-    best.map(|b| (b.1, b.2, b.0 as f64 / sample.len() as f64))
+    best.map(|b| (b.2, b.3, b.1 as f64 / sample.len() as f64))
 }
 
 /// Fewest share of a short-period array's 11-mers in a long family for the
