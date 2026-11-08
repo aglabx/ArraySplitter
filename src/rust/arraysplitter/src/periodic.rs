@@ -51,6 +51,8 @@ pub enum Segment {
 pub struct WrapAlignment {
     /// Array positions where the path crosses template boundary 0, sorted.
     pub cuts: Vec<usize>,
+    /// Variant of the turn that ended at each cut (0 for a single template).
+    pub turn_variant: Vec<usize>,
     /// Aligned and spacer stretches in order; they tile the array.
     pub segments: Vec<Segment>,
     /// Total cost (hundredths of an edit).
@@ -90,34 +92,56 @@ const FROM_SPACER: u8 = 3; // re-entry after spacer
 /// Align `seq` to the periodic template `t` (free start and end phase; the
 /// array may also start and end in the spacer state).
 pub fn wrap_align(seq: &[u8], t: &[u8]) -> Option<WrapAlignment> {
-    let l = t.len();
+    wrap_align_mix(seq, &[t])
+}
+
+/// Align `seq` to a family given as a mixture of phased variants: one cycle
+/// per variant, all sharing the node "template position 0". At every turn the
+/// path may enter any variant, so each monomer is aligned to its closest
+/// variant; a single variant is the plain periodic template. Cuts are the
+/// entries into the shared node; `turn_variant[k]` is the variant of the turn
+/// that ended at `cuts[k]`.
+pub fn wrap_align_mix(seq: &[u8], variants: &[&[u8]]) -> Option<WrapAlignment> {
     let n = seq.len();
-    if l == 0 || n == 0 || l > MAX_TEMPLATE {
+    if n == 0 || variants.is_empty() || variants.iter().any(|v| v.len() < 2 || v.len() > MAX_TEMPLATE) {
         return None;
     }
-    if n > chunk_len(l) {
-        return Some(wrap_align_chunked(seq, t));
+    let total: usize = variants.iter().map(|v| v.len()).sum();
+    if n > chunk_len(total) {
+        return Some(wrap_align_chunked(seq, variants));
     }
-    // d[j]: best cost of a path that has consumed seq[..i] and sits at
-    // template boundary j (next template base t[j]).
+    // State 0: the shared boundary 0. Variant v, boundary j (1..L_v-1):
+    // base[v] + j - 1.
+    let mut base = Vec::with_capacity(variants.len());
+    let mut s_total = 1usize;
+    for v in variants {
+        base.push(s_total);
+        s_total += v.len() - 1;
+    }
+    let mut var_of = vec![usize::MAX; s_total];
+    let mut j_of = vec![0usize; s_total];
+    for (vi, v) in variants.iter().enumerate() {
+        for j in 1..v.len() {
+            var_of[base[vi] + j - 1] = vi;
+            j_of[base[vi] + j - 1] = j;
+        }
+    }
+    let last = |vi: usize| base[vi] + variants[vi].len() - 2; // boundary L_v - 1
     let inf = u32::MAX / 4;
-    let mut prev = vec![0u32; l];
-    let mut cur = vec![inf; l];
-    let mut tb = vec![FROM_DIAG; (n + 1) * l];
-    // Spacer state per row and where it was entered from.
+    let mut prev = vec![0u32; s_total];
+    let mut cur = vec![inf; s_total];
+    let mut tb = vec![FROM_SPACER; (n + 1) * s_total];
+    let mut zsrc = vec![0u16; n + 1]; // variant entering state 0 by DIAG/LEFT
     let mut x_prev: u32 = 0;
-    let mut x_from: Vec<u32> = vec![u32::MAX; n + 1]; // u32::MAX: from spacer; else template boundary j it left at row i-1
-    for c in tb[..l].iter_mut() {
-        *c = FROM_SPACER;
-    }
+    let mut x_from: Vec<u32> = vec![u32::MAX; n + 1];
+    let cost = |a: u8, b: u8| if a == b { 0 } else { MISMATCH };
     for i in 1..=n {
         let b = seq[i - 1];
-        // Spacer: stay, or open from the best aligned boundary of row i-1.
-        let (mut jbest, mut vbest) = (0usize, prev[0]);
-        for (j, &v) in prev.iter().enumerate() {
+        let (mut sbest, mut vbest) = (0usize, prev[0]);
+        for (k, &v) in prev.iter().enumerate() {
             if v < vbest {
                 vbest = v;
-                jbest = j;
+                sbest = k;
             }
         }
         let stay = x_prev + SPACER_BASE;
@@ -126,33 +150,73 @@ pub fn wrap_align(seq: &[u8], t: &[u8]) -> Option<WrapAlignment> {
             x_from[i] = u32::MAX;
             stay
         } else {
-            x_from[i] = jbest as u32;
+            x_from[i] = sbest as u32;
             open
         };
-        let row = &mut tb[i * l..(i + 1) * l];
-        for j in 0..l {
-            let jm = if j == 0 { l - 1 } else { j - 1 };
-            let d = prev[jm] + if b == t[jm] { 0 } else { MISMATCH };
-            let u = prev[j] + GAP;
-            let s = x_cur; // re-enter at boundary j after this spacer base
-            let (v, dir) = if d <= u && d <= s {
-                (d, FROM_DIAG)
-            } else if u <= s {
-                (u, FROM_UP)
-            } else {
-                (s, FROM_SPACER)
-            };
-            cur[j] = v;
-            row[j] = dir;
+        let row = i * s_total;
+        // Shared node, without same-row deletions yet.
+        {
+            let mut best = (prev[0] + GAP, FROM_UP, 0u16);
+            for (vi, v) in variants.iter().enumerate() {
+                let d = prev[last(vi)] + cost(b, v[v.len() - 1]);
+                if d < best.0 || (d == best.0 && best.1 != FROM_DIAG) {
+                    best = (d, FROM_DIAG, vi as u16);
+                }
+            }
+            if x_cur < best.0 {
+                best = (x_cur, FROM_SPACER, 0);
+            }
+            cur[0] = best.0;
+            tb[row] = best.1;
+            zsrc[i] = best.2;
         }
-        // Template deletions around the circle: two passes reach every chain.
-        for _pass in 0..2 {
-            for j in 0..l {
-                let jm = if j == 0 { l - 1 } else { j - 1 };
-                let v = cur[jm] + GAP;
-                if v < cur[j] {
-                    cur[j] = v;
-                    row[j] = FROM_LEFT;
+        // Variant states in order: deletions from the previous boundary of
+        // this row are taken as we go.
+        for (vi, v) in variants.iter().enumerate() {
+            for j in 1..v.len() {
+                let k = base[vi] + j - 1;
+                let pred = if j == 1 { 0 } else { k - 1 };
+                let d = prev[pred] + cost(b, v[j - 1]);
+                let u = prev[k] + GAP;
+                let (mut val, mut dir) = if d <= u && d <= x_cur {
+                    (d, FROM_DIAG)
+                } else if u <= x_cur {
+                    (u, FROM_UP)
+                } else {
+                    (x_cur, FROM_SPACER)
+                };
+                let l = cur[pred] + GAP;
+                if l < val {
+                    val = l;
+                    dir = FROM_LEFT;
+                }
+                cur[k] = val;
+                tb[row + k] = dir;
+            }
+        }
+        // Deletions through the shared node, then once more around each cycle.
+        let mut z_changed = false;
+        for vi in 0..variants.len() {
+            let l = cur[last(vi)] + GAP;
+            if l < cur[0] {
+                cur[0] = l;
+                tb[row] = FROM_LEFT;
+                zsrc[i] = vi as u16;
+                z_changed = true;
+            }
+        }
+        if z_changed {
+            for (vi, v) in variants.iter().enumerate() {
+                for j in 1..v.len() {
+                    let k = base[vi] + j - 1;
+                    let pred = if j == 1 { 0 } else { k - 1 };
+                    let l = cur[pred] + GAP;
+                    if l < cur[k] {
+                        cur[k] = l;
+                        tb[row + k] = FROM_LEFT;
+                    } else if j > 1 {
+                        break; // the chain from the shared node stopped improving
+                    }
                 }
             }
         }
@@ -160,80 +224,87 @@ pub fn wrap_align(seq: &[u8], t: &[u8]) -> Option<WrapAlignment> {
         x_prev = x_cur;
     }
 
-    // End: best aligned boundary, or the spacer state.
-    let (mut jend, mut vend) = (0usize, prev[0]);
-    for (j, &v) in prev.iter().enumerate() {
+    let (mut kend, mut vend) = (0usize, prev[0]);
+    for (k, &v) in prev.iter().enumerate() {
         if v < vend {
             vend = v;
-            jend = j;
+            kend = k;
         }
     }
     let end_in_spacer = x_prev < vend;
-    let cost = vend.min(x_prev) as u64;
+    let total_cost = vend.min(x_prev) as u64;
 
-    // Traceback: (row i, boundary j, in_spacer).
-    let mut cuts = Vec::new();
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
     let mut i = n;
-    let mut j = jend;
+    let mut k = kend;
     let mut spacer = end_in_spacer;
     let mut seg_end = n;
     let mut segments_rev: Vec<Segment> = Vec::new();
     let mut edits: u32 = 0;
     while i > 0 {
         if spacer {
-            // Walk back through spacer bases.
             let from = x_from[i];
             i -= 1;
             if from != u32::MAX {
-                // Spacer opened after row i at boundary `from`.
                 segments_rev.push(Segment::Spacer { start: i, end: seg_end });
                 seg_end = i;
                 spacer = false;
-                j = from as usize;
+                k = from as usize;
                 edits = 0;
             }
             continue;
         }
-        let dir = tb[i * l + j];
-        match dir {
-            FROM_DIAG => {
-                let jm = if j == 0 { l - 1 } else { j - 1 };
-                if seq[i - 1] != t[jm] {
-                    edits += MISMATCH;
+        let dir = tb[i * s_total + k];
+        if dir == FROM_SPACER {
+            segments_rev.push(Segment::Aligned { start: i, end: seg_end, edits });
+            seg_end = i;
+            spacer = true;
+            edits = 0;
+            continue;
+        }
+        if k == 0 {
+            match dir {
+                FROM_UP => {
+                    edits += GAP;
+                    i -= 1;
                 }
-                if j == 0 {
-                    cuts.push(i);
+                _ => {
+                    let vi = zsrc[i] as usize;
+                    let v = variants[vi];
+                    cuts.push((i, vi));
+                    if dir == FROM_DIAG {
+                        edits += cost(seq[i - 1], v[v.len() - 1]);
+                        i -= 1;
+                    } else {
+                        edits += GAP;
+                    }
+                    k = last(vi);
                 }
-                i -= 1;
-                j = jm;
             }
-            FROM_UP => {
-                edits += GAP;
-                i -= 1;
-            }
-            FROM_LEFT => {
-                let jm = if j == 0 { l - 1 } else { j - 1 };
-                edits += GAP;
-                if j == 0 {
-                    cuts.push(i);
+        } else {
+            let (vi, j) = (var_of[k], j_of[k]);
+            let pred = if j == 1 { 0 } else { k - 1 };
+            match dir {
+                FROM_DIAG => {
+                    edits += cost(seq[i - 1], variants[vi][j - 1]);
+                    i -= 1;
+                    k = pred;
                 }
-                j = jm;
-            }
-            _ => {
-                // Re-entered from the spacer after consuming base i-1.
-                segments_rev.push(Segment::Aligned { start: i, end: seg_end, edits });
-                seg_end = i;
-                spacer = true;
-                edits = 0;
+                FROM_UP => {
+                    edits += GAP;
+                    i -= 1;
+                }
+                _ => {
+                    edits += GAP;
+                    k = pred;
+                }
             }
         }
     }
-    if seg_end > 0 || segments_rev.is_empty() {
-        if spacer {
-            segments_rev.push(Segment::Spacer { start: 0, end: seg_end });
-        } else {
-            segments_rev.push(Segment::Aligned { start: 0, end: seg_end, edits });
-        }
+    if spacer {
+        segments_rev.push(Segment::Spacer { start: 0, end: seg_end });
+    } else {
+        segments_rev.push(Segment::Aligned { start: 0, end: seg_end, edits });
     }
     segments_rev.reverse();
     let segments: Vec<Segment> = segments_rev
@@ -243,18 +314,51 @@ pub fn wrap_align(seq: &[u8], t: &[u8]) -> Option<WrapAlignment> {
         })
         .collect();
     cuts.sort_unstable();
-    cuts.dedup();
-    Some(WrapAlignment { cuts, segments, cost })
+    cuts.dedup_by_key(|c| c.0);
+    Some(WrapAlignment {
+        cuts: cuts.iter().map(|c| c.0).collect(),
+        turn_variant: cuts.iter().map(|c| c.1).collect(),
+        segments,
+        cost: total_cost,
+    })
+}
+
+/// Share of the array taken by the spacer above which the mixture is tried.
+pub const MIXTURE_TRIGGER: f64 = 0.20;
+/// The mixture is kept only if it lowers the spacer share by this much.
+pub const MIXTURE_MIN_GAIN: f64 = 0.10;
+
+/// Cascade: align to the family's main template; only when more than
+/// [`MIXTURE_TRIGGER`] of the array falls to the spacer (diverged variants a
+/// single consensus does not reach) and the family has variants, align to the
+/// mixture, and keep it if the spacer share drops by [`MIXTURE_MIN_GAIN`].
+/// Returns the alignment and whether the mixture was used.
+pub fn wrap_align_family(seq: &[u8], variants: &[&[u8]]) -> Option<(WrapAlignment, bool)> {
+    let single = wrap_align_mix(seq, &variants[..1])?;
+    if variants.len() < 2 || seq.is_empty() {
+        return Some((single, false));
+    }
+    let share = |a: &WrapAlignment| a.spacer_bases() as f64 / seq.len() as f64;
+    if share(&single) <= MIXTURE_TRIGGER {
+        return Some((single, false));
+    }
+    match wrap_align_mix(seq, variants) {
+        Some(mix) if share(&single) - share(&mix) >= MIXTURE_MIN_GAIN => Some((mix, true)),
+        _ => Some((single, false)),
+    }
 }
 
 /// Long arrays in overlapping chunks; each chunk keeps the cuts and
 /// segments of its core (the overlap halves go to the neighbours).
-fn wrap_align_chunked(seq: &[u8], t: &[u8]) -> WrapAlignment {
+fn wrap_align_chunked(seq: &[u8], variants: &[&[u8]]) -> WrapAlignment {
     let n = seq.len();
-    let overlap = overlap_len(t.len());
-    let chunk = chunk_len(t.len());
+    let total: usize = variants.iter().map(|v| v.len()).sum();
+    let longest = variants.iter().map(|v| v.len()).max().unwrap_or(1);
+    let overlap = overlap_len(longest);
+    let chunk = chunk_len(total);
     let step = chunk - overlap;
     let mut cuts = Vec::new();
+    let mut turn_variant = Vec::new();
     let mut segments: Vec<Segment> = Vec::new();
     let mut cost = 0u64;
     let mut start = 0usize;
@@ -262,9 +366,15 @@ fn wrap_align_chunked(seq: &[u8], t: &[u8]) -> WrapAlignment {
         let end = (start + chunk).min(n);
         let core_lo = if start == 0 { 0 } else { start + overlap / 2 };
         let core_hi = if end == n { n } else { end - overlap / 2 };
-        let a = wrap_align(&seq[start..end], t).expect("non-empty chunk");
+        let a = wrap_align_mix(&seq[start..end], variants).expect("non-empty chunk");
         cost += a.cost;
-        cuts.extend(a.cuts.iter().map(|c| c + start).filter(|&c| c >= core_lo && c < core_hi.max(core_lo + 1)));
+        for (c, v) in a.cuts.iter().zip(&a.turn_variant) {
+            let c = c + start;
+            if c >= core_lo && c < core_hi.max(core_lo + 1) {
+                cuts.push(c);
+                turn_variant.push(*v);
+            }
+        }
         for s in a.segments {
             let (s0, s1, sp, e) = match s {
                 Segment::Aligned { start: a0, end: a1, edits } => (a0 + start, a1 + start, false, edits),
@@ -276,7 +386,6 @@ fn wrap_align_chunked(seq: &[u8], t: &[u8]) -> WrapAlignment {
             }
             let part = ((e as u64) * (c1 - c0) as u64 / (s1 - s0).max(1) as u64) as u32;
             let seg = if sp { Segment::Spacer { start: c0, end: c1 } } else { Segment::Aligned { start: c0, end: c1, edits: part } };
-            // Merge with the previous segment of the same kind.
             match (segments.last_mut(), &seg) {
                 (Some(Segment::Aligned { end: pe, edits: pd, .. }), Segment::Aligned { start: s, end: e2, edits: d }) if *pe == *s => {
                     *pe = *e2;
@@ -293,9 +402,15 @@ fn wrap_align_chunked(seq: &[u8], t: &[u8]) -> WrapAlignment {
         }
         start += step;
     }
-    cuts.sort_unstable();
-    cuts.dedup();
-    WrapAlignment { cuts, segments, cost }
+    let mut pairs: Vec<(usize, usize)> = cuts.into_iter().zip(turn_variant).collect();
+    pairs.sort_unstable();
+    pairs.dedup_by_key(|c| c.0);
+    WrapAlignment {
+        cuts: pairs.iter().map(|c| c.0).collect(),
+        turn_variant: pairs.iter().map(|c| c.1).collect(),
+        segments,
+        cost,
+    }
 }
 
 #[cfg(test)]
@@ -438,6 +553,75 @@ mod tests {
         let a = wrap_align(&s, &t).unwrap();
         let (hit, extra) = near(&a.cuts, &starts[1..], 3);
         assert!(hit * 100 >= (starts.len() - 1) * 93 && extra <= 2, "hit {} of {}, extra {}", hit, starts.len() - 1, extra);
+    }
+
+    #[test]
+    fn mixture_of_variants_covers_a_heterogeneous_hor() {
+        // 13 variants, each ~50% from the base monomer (70% of positions
+        // redrawn), so a single consensus costs more per base than the spacer
+        // (as for half of the cat B1 field). Substitutions only, so all share
+        // the base's coordinates (position 0). 6 copies of the HOR, 1% noise.
+        let mut rng = Rng(9);
+        let t = rng.seq(113);
+        let variants: Vec<Vec<u8>> = (0..13)
+            .map(|_| t.iter().map(|&b| if rng.below(100) < 70 { b"ACGT"[rng.below(4)] } else { b }).collect())
+            .collect();
+        let mut s = Vec::new();
+        let mut starts = Vec::new();
+        let mut which = Vec::new();
+        for _ in 0..6 {
+            for (vi, v) in variants.iter().enumerate() {
+                starts.push(s.len());
+                which.push(vi);
+                s.extend(rng.diverge(v, 10));
+            }
+        }
+        let single = wrap_align(&s, &t).unwrap();
+        let refs: Vec<&[u8]> = variants.iter().map(|v| v.as_slice()).collect();
+        let mix = wrap_align_mix(&s, &refs).unwrap();
+        let cov = |a: &WrapAlignment| 1.0 - a.spacer_bases() as f64 / s.len() as f64;
+        assert!(cov(&mix) > 0.97, "mixture coverage {:.3}", cov(&mix));
+        assert!(cov(&mix) > cov(&single) + 0.2, "single {:.3} vs mixture {:.3}", cov(&single), cov(&mix));
+        let (hit, extra) = near(&mix.cuts, &starts[1..], 2);
+        assert!(hit * 100 >= (starts.len() - 1) * 97 && extra <= 1, "hit {} of {}, extra {}", hit, starts.len() - 1, extra);
+        // The turn ending at the start of monomer k used monomer k-1's variant.
+        let mut right = 0;
+        for (c, v) in mix.cuts.iter().zip(&mix.turn_variant) {
+            if let Some(p) = starts.iter().position(|&x| x == *c) {
+                if p > 0 && which[p - 1] == *v {
+                    right += 1;
+                }
+            }
+        }
+        assert!(right * 100 >= mix.cuts.len() * 95, "variant right for {} of {} turns", right, mix.cuts.len());
+    }
+
+    #[test]
+    fn cascade_uses_the_mixture_only_where_one_consensus_falls_short() {
+        let mut rng = Rng(10);
+        let t = rng.seq(113);
+        let variants: Vec<Vec<u8>> = (0..13)
+            .map(|_| t.iter().map(|&b| if rng.below(100) < 70 { b"ACGT"[rng.below(4)] } else { b }).collect())
+            .collect();
+        let mut refs: Vec<&[u8]> = vec![t.as_slice()];
+        refs.extend(variants.iter().map(|v| v.as_slice()));
+        // Homogeneous: copies of the main template.
+        let mut homo = Vec::new();
+        for _ in 0..60 {
+            homo.extend(rng.diverge(&t, 20));
+        }
+        let (_, used) = wrap_align_family(&homo, &refs).unwrap();
+        assert!(!used, "homogeneous array must stay on the single template");
+        // Heterogeneous: the 13 variants, 6 copies.
+        let mut het = Vec::new();
+        for _ in 0..6 {
+            for v in &variants {
+                het.extend(rng.diverge(v, 10));
+            }
+        }
+        let (a, used) = wrap_align_family(&het, &refs).unwrap();
+        assert!(used, "heterogeneous HOR must switch to the mixture");
+        assert!((a.spacer_bases() as f64) < 0.05 * het.len() as f64);
     }
 
     #[test]

@@ -55,6 +55,16 @@ fn main() {
             let real = x.cost as f64 / 100.0 / w as f64;
             let n = wrap_align(&null, t.seq.as_bytes()).map(|n| n.cost as f64 / 100.0 / w as f64).unwrap_or(f64::NAN);
             println!("{:<7} {:>4} {:>3}  {:>7.3}  {:>7}  {:>6}  {:.3}  {:.3}  {:.3}  {:.3}  {:.3}", t.id, l, k, dev, sup, s, cov, x.aligned_identity(), real, n, n - real);
+            if !t.variants.is_empty() {
+                let mix = t.all_variants();
+                let q = if s == "+" { fwd } else { rev };
+                if let Some(m) = arraysplitter_rs::periodic::wrap_align_mix(q, &mix) {
+                    let mcov = 1.0 - m.spacer_bases() as f64 / w as f64;
+                    let mreal = m.cost as f64 / 100.0 / w as f64;
+                    let mn = arraysplitter_rs::periodic::wrap_align_mix(&null, &mix).map(|n| n.cost as f64 / 100.0 / w as f64).unwrap_or(f64::NAN);
+                    println!("  + mixture of {} variants: cov {:.3}  ident {:.3}  real {:.3}  null {:.3}  gain {:.3}", mix.len(), mcov, m.aligned_identity(), mreal, mn, mn - mreal);
+                }
+            }
         }
     }
 }

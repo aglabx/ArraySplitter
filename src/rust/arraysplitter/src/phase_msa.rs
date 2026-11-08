@@ -141,6 +141,83 @@ pub struct MsaCandidate {
     /// Star-MSA consensus of the array's own leaves (canonical strand).
     pub consensus: String,
     pub support: usize,
+    /// Monomer types of the array ([`monomer_centers`]), canonical strand;
+    /// they become phased variants of the family.
+    pub centers: Vec<String>,
+}
+
+/// Most variants a family keeps.
+pub const MAX_VARIANTS: usize = 16;
+
+/// Monomer types of one array: leaves within 0.8-1.25x of the median length
+/// (at most 200, evenly sampled) are taken in order, and a leaf founds a new
+/// type when it is below 0.80 identity to every type so far (at most
+/// `max_centers`). Each type is the star-MSA consensus of the leaves nearest to
+/// it (the leaf itself with fewer than 3).
+pub fn monomer_centers(leaves: &[&str], max_centers: usize) -> Vec<String> {
+    let mut lens: Vec<usize> = leaves.iter().map(|s| s.len()).collect();
+    lens.sort_unstable();
+    let med = match lens.get(lens.len() / 2) {
+        Some(&m) if m > 0 && m <= MAX_ALIGN_LEN => m,
+        _ => return Vec::new(),
+    };
+    let near: Vec<&str> = leaves.iter().copied().filter(|s| s.len() * 5 >= med * 4 && s.len() * 4 <= med * 5).collect();
+    let step = (near.len() / 200).max(1);
+    let sample: Vec<&str> = near.iter().step_by(step).take(200).copied().collect();
+    let ident = |a: &str, b: &str| 1.0 - levenshtein_exp(a.as_bytes(), b.as_bytes()) as f64 / a.len().max(b.len()).max(1) as f64;
+    let mut seeds: Vec<&str> = Vec::new();
+    for &leaf in &sample {
+        if seeds.len() >= max_centers {
+            break;
+        }
+        if seeds.iter().all(|c| ident(leaf, c) < 0.80) {
+            seeds.push(leaf);
+        }
+    }
+    let mut members: Vec<Vec<&str>> = vec![Vec::new(); seeds.len()];
+    for &leaf in &sample {
+        if let Some((k, _)) = seeds
+            .iter()
+            .enumerate()
+            .map(|(k, c)| (k, ident(leaf, c)))
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(b.0.cmp(&a.0)))
+        {
+            members[k].push(leaf);
+        }
+    }
+    seeds
+        .iter()
+        .zip(members)
+        .map(|(seed, m)| if m.len() >= 3 { star_consensus(&m).unwrap_or_else(|| seed.to_string()) } else { seed.to_string() })
+        .collect()
+}
+
+/// Add `units` (canonical-strand monomer types of one array) to family `fi`
+/// as phased variants: each is oriented and rotated to the family's position 0
+/// by its best circular alignment to the family template (kept at identity >=
+/// MIN_LEAF_IDENTITY), and skipped when a variant at >= 0.85 identity exists.
+fn add_variants(set: &mut TemplateSet, fi: usize, units: &[String]) {
+    for u in units {
+        if set.templates[fi].variants.len() >= MAX_VARIANTS {
+            return;
+        }
+        let (id, reverse, rot) = match circular_match(u, &set.templates[fi].seq) {
+            Some(m) => m,
+            None => continue,
+        };
+        if id < MIN_LEAF_IDENTITY || u.len() < 22 {
+            continue;
+        }
+        let o = if reverse { crate::sequence::get_revcomp(u) } else { u.clone() };
+        let phased = format!("{}{}", &o[rot..], &o[..rot]);
+        let dup = set.templates[fi]
+            .all_variants()
+            .iter()
+            .any(|v| place_identity(phased.as_bytes(), v).map_or(false, |x| x >= 0.85));
+        if !dup {
+            set.templates[fi].variants.push(phased);
+        }
+    }
 }
 
 /// Up to `k` templates passing `keep`, ranked by shared 11-mers with `seq`
@@ -235,21 +312,24 @@ pub fn find_descent(seq: &str, leaf_period: usize, set: &TemplateSet) -> Option<
     let mut best: Option<(usize, usize, bool, f64)> = None; // (len, idx, reverse, identity)
     for i in cands {
         let t = set.templates[i].seq.as_bytes();
+        let mix = set.templates[i].all_variants();
         let pick = [(false, fwd), (true, rev)]
             .into_iter()
-            .filter_map(|(r, s)| crate::periodic::wrap_align(s, t).map(|a| (r, a)))
-            .min_by_key(|(_, a)| a.cost);
-        let (r, a) = match pick {
+            .filter_map(|(r, s)| crate::periodic::wrap_align_family(s, &mix).map(|(a, used)| (r, a, used)))
+            .min_by_key(|(_, a, _)| a.cost);
+        let (r, a, used_mix) = match pick {
             Some(p) => p,
             None => continue,
         };
+        // The null is aligned the way the sample was: single template, or mixture.
+        let null_mix: Vec<&[u8]> = if used_mix { mix.clone() } else { mix[..1].to_vec() };
         let cov = 1.0 - a.spacer_bases() as f64 / w as f64;
         let id = a.aligned_identity();
         if cov < 0.6 || id < MIN_LEAF_IDENTITY {
             continue;
         }
         let real = a.cost as f64 / 100.0 / w as f64;
-        let null_cost = match crate::periodic::wrap_align(&null, t) {
+        let null_cost = match crate::periodic::wrap_align_mix(&null, &null_mix) {
             Some(n) => n.cost as f64 / 100.0 / w as f64,
             None => continue,
         };
@@ -357,8 +437,16 @@ pub fn extend_msa_templates(initial: TemplateSet, mut cands: Vec<MsaCandidate>, 
     let mut unusable = 0usize;
     for c in cands {
         let compat = best_family(&c.consensus, &set, true);
-        if compat.map_or(false, |m| m.1 >= JOIN_IDENTITY) {
-            continue;
+        if let Some((fi, id, _, _)) = compat {
+            if id >= JOIN_IDENTITY {
+                // Variants only when monomer types were collected (opt-in).
+                if !c.centers.is_empty() {
+                    let mut units = vec![c.consensus.clone()];
+                    units.extend(c.centers.iter().cloned());
+                    add_variants(&mut set, fi, &units);
+                }
+                continue;
+            }
         }
         let parent = compat
             .filter(|m| m.1 >= MIN_ARRAY_IDENTITY)
@@ -373,7 +461,11 @@ pub fn extend_msa_templates(initial: TemplateSet, mut cands: Vec<MsaCandidate>, 
         let id = format!("fam{}", set.len() + 1);
         let desc = format!("seed={} support={} len={} phase_from={} model=msa", c.array_id, c.support, seq.len(), from);
         match PhaseTemplate::new(&id, &seq, &desc) {
-            Ok(t) => set.push(t).expect("generated family ids are unique"),
+            Ok(t) => {
+                set.push(t).expect("generated family ids are unique");
+                let fi = set.len() - 1;
+                add_variants(&mut set, fi, &c.centers);
+            }
             Err(_) => unusable += 1,
         }
     }
@@ -511,8 +603,8 @@ mod tests {
         let rot = 50.min(b0.len() - 1);
         let b = crate::sequence::get_revcomp(&format!("{}{}", &b0[rot..], &b0[..rot]));
         let built = build_msa_templates(vec![
-            MsaCandidate { array_id: "a".into(), consensus: a.clone(), support: 10 },
-            MsaCandidate { array_id: "b".into(), consensus: b, support: 5 },
+            MsaCandidate { array_id: "a".into(), consensus: a.clone(), support: 10, centers: Vec::new() },
+            MsaCandidate { array_id: "b".into(), consensus: b, support: 5, centers: Vec::new() },
         ], 100);
         let fams = &built.set.templates;
         assert_eq!(fams.len(), 2, "{:?}", fams.iter().map(|t| &t.description).collect::<Vec<_>>());

@@ -364,6 +364,13 @@ Monomers of a heterogeneous HOR can differ by up to ~45%, with indels, so exact 
    diverged. A spacer state (0.45 edits per base, between random sequence and a diverged monomer) takes
    non-template sequence; such stretches become `spacer` leaves. Arrays above 60 kb are aligned in overlapping
    chunks (the phase is absolute, so the chunks agree).
+4. Experimental, off by default (`--family-variants N`): a family can be a **mixture of phased variants**, one cycle
+   per variant sharing template position 0, so each turn takes its closest variant (`wrap_align_mix`; a single
+   variant is the plain template). Variants are the monomer types of heterogeneous arrays, written to
+   `templates.fasta` as `<family>/v<k>` records. A cascade aligns to the main template first and to the mixture
+   only when more than 20% falls to the spacer. Measured: on the cat benchmark the mixture for every heterogeneous
+   array added 2 pat fields, but cost 0.6 points on *A. thaliana* and up to 10× time, because the variants come
+   from other arrays; the cascade kept the time down but not the gain.
 
 ### Both experts
 

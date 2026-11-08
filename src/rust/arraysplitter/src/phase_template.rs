@@ -92,6 +92,9 @@ pub struct PhaseTemplate {
     pub seq: String,
     /// Free-text description (FASTA header remainder) kept for provenance.
     pub description: String,
+    /// Further phased variants of the family (same position 0), for the
+    /// mixture alignment of heterogeneous HORs. Written as `<id>/v<k>` records.
+    pub variants: Vec<String>,
     /// k-mer code -> template position, for k-mers that occur once on the
     /// circular template. Repeated k-mers are ambiguous for phase and dropped.
     kmer_pos: FxHashMap<u32, u32>,
@@ -150,7 +153,13 @@ impl PhaseTemplate {
             seq: upper,
             description: description.to_string(),
             kmer_pos: first,
+            variants: Vec::new(),
         })
+    }
+
+    /// The template and its variants, for [`crate::periodic::wrap_align_mix`].
+    pub fn all_variants(&self) -> Vec<&[u8]> {
+        std::iter::once(self.seq.as_bytes()).chain(self.variants.iter().map(|v| v.as_bytes())).collect()
     }
 
     pub fn len(&self) -> usize {
@@ -310,8 +319,23 @@ impl TemplateSet {
         if records.is_empty() {
             return Err(format!("templates file '{}' has no FASTA records", path));
         }
-        let mut templates = Vec::with_capacity(records.len());
+        let mut templates: Vec<PhaseTemplate> = Vec::with_capacity(records.len());
         for r in records {
+            // `<family>/v<k>` records are phased variants of the family before them.
+            if let Some((fam, _)) = r.id.split_once('/') {
+                let seq = r.sequence.trim().to_ascii_uppercase();
+                if let Some((pos, ch)) = seq.char_indices().find(|(_, c)| !matches!(c, 'A' | 'C' | 'G' | 'T')) {
+                    return Err(format!("{}: variant '{}' has non-ACGT character '{}' at position {}", path, r.id, ch, pos));
+                }
+                if seq.len() < MIN_TEMPLATE_LEN {
+                    return Err(format!("{}: variant '{}' is {} bp; the minimum is {} bp", path, r.id, seq.len(), MIN_TEMPLATE_LEN));
+                }
+                match templates.last_mut() {
+                    Some(t) if t.id == fam => t.variants.push(seq),
+                    _ => return Err(format!("{}: variant '{}' does not follow its family '{}'", path, r.id, fam)),
+                }
+                continue;
+            }
             templates.push(
                 PhaseTemplate::new(&r.id, &r.sequence, &r.description)
                     .map_err(|e| format!("{}: {}", path, e))?,

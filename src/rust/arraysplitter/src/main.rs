@@ -22,8 +22,8 @@ use arraysplitter_rs::{
     recursive_hor::{RecursiveResult, decompose_hors_to_base, recursive_result_from_leaves, DEFAULT_MIN_SUBMONOMER_LEN},
     config::{AutocorrParams, PeriodFinder},
     constellation::LevelRegime,
-    phase_msa::{best_family, build_msa_templates, extend_msa_templates, find_descent, place, star_consensus, MsaCandidate, MIN_ARRAY_IDENTITY},
-    periodic::{wrap_align, Segment},
+    phase_msa::{best_family, build_msa_templates, extend_msa_templates, find_descent, monomer_centers, place, star_consensus, MsaCandidate, MIN_ARRAY_IDENTITY},
+    periodic::{wrap_align_family, Segment},
     phase_template::{
         build_templates, fill_gaps_with_own_cuts, layout_from_cuts, layout_from_template, TemplateCandidate, TemplateMatch, TemplateSet,
         DEFAULT_FAMILY_SCORE, DEFAULT_MIN_TEMPLATE_SCORE,
@@ -274,6 +274,13 @@ struct Args {
     /// 0.04; zebra finch and A. thaliana CEN178 arrays median 0.61).
     #[arg(long, default_value_t = 0.15)]
     router_homogeneity: f64,
+
+    /// Experimental: monomer types per heterogeneous array kept as phased
+    /// variants of its family (mixture alignment). Default 0 (off): on cat113
+    /// it added 2 pat fields but cost 0.6 points on A. thaliana reads and up
+    /// to 10x time, because the variants come from other arrays.
+    #[arg(long, default_value_t = 0)]
+    family_variants: usize,
 }
 
 /// How family templates are matched and how cuts are placed.
@@ -833,7 +840,7 @@ fn process_array(
                     // DP): a cut wherever the path crosses template position 0,
                     // spacer stretches for non-template sequence.
                     let t = template.seq.as_bytes();
-                    match wrap_align(working_array.as_bytes(), t) {
+                    match wrap_align_family(working_array.as_bytes(), &template.all_variants()).map(|x| x.0) {
                         Some(wa) => {
                             let mut lay = layout_from_cuts(&working_array, &decomposition, period, template.len(), wa.cuts.clone(), |s: &[u8]| {
                                 place(s, t).map_or(0.0, |x| x.identity)
@@ -1131,6 +1138,7 @@ fn collect_template_candidates(
     model: PhaseModel,
     min_period: usize,
     route_homogeneity: f64,
+    family_variants: usize,
 ) -> (Vec<TemplateCandidate>, Vec<MsaCandidate>, Vec<Option<OwnDecomp>>, usize) {
     let (input_tx, input_rx) = mpsc::sync_channel::<Option<InputRecord>>(num_workers * 2);
     type Pass1 = (usize, Option<TemplateCandidate>, Option<MsaCandidate>, Option<OwnDecomp>);
@@ -1185,7 +1193,12 @@ fn collect_template_candidates(
                     // Homogeneous arrays feed the k-mer family builder (their
                     // medoid), heterogeneous ones the msa builder (consensus).
                     let msa = if long && use_consensus {
-                        consensus.clone().map(|c| MsaCandidate { array_id: input.id.clone(), consensus: c, support: leaves.len() })
+                        consensus.clone().map(|c| MsaCandidate {
+                            array_id: input.id.clone(),
+                            consensus: c,
+                            support: leaves.len(),
+                            centers: if family_variants > 0 { monomer_centers(&leaves, family_variants) } else { Vec::new() },
+                        })
                     } else {
                         None
                     };
@@ -1250,6 +1263,10 @@ fn write_templates_fasta(path: &str, set: &TemplateSet) -> std::io::Result<()> {
     for t in &set.templates {
         writeln!(w, ">{} {}", t.id, t.description)?;
         writeln!(w, "{}", t.seq)?;
+        for (k, v) in t.variants.iter().enumerate() {
+            writeln!(w, ">{}/v{} variant_of={}", t.id, k + 1, t.id)?;
+            writeln!(w, "{}", v)?;
+        }
     }
     w.flush()
 }
@@ -2345,7 +2362,7 @@ fn main() {
         log_info!("Phase sync pass 1: one template unit per array (turn off with --no-phase-sync)...");
         let (cands, msa_cands, cache, n_arrays) = collect_template_candidates(
             &args.input, num_workers, &predefined_cuts, depth, &method, max_period, &autocorr_params, phase_model,
-            args.phase_min_period, args.router_homogeneity,
+            args.phase_min_period, args.router_homogeneity, args.family_variants,
         );
         let n_units = cands.len() + msa_cands.len();
         log_info!("Phase sync pass 1: {} of {} arrays gave a template unit", n_units, n_arrays);
