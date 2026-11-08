@@ -396,3 +396,48 @@ fn cli_hor_of_diverged_monomers_is_cut_into_family_monomers() {
     }
     eprintln!("own mono_period {} -> {} via {} ({} monomers)", own_mp, mp, row["phase_expert"], n);
 }
+
+#[test]
+fn cli_mixed_array_cuts_the_long_repeat_and_its_own_short_period() {
+    // A read end of telomere-like 7-bp repeat (6 kb) followed by 15 copies of
+    // a 178-bp monomer: the own period is the 7-mer, so v1.11 left the
+    // monomers to the short-period expert. The structure model cuts the
+    // monomers at the family template and the 7-mer stretch, a read-end
+    // flank, by the array's own short period.
+    let dir = workdir("cli_mixed");
+    let mut rng = Rng(91);
+    let t: Vec<u8> = (0..178).map(|_| rng.base()).collect();
+    let mut arr: Vec<u8> = b"TTTAGGG".iter().cycle().take(6006).copied().collect();
+    rng.mutate(&mut arr, 5);
+    let tel_end = arr.len();
+    for _ in 0..15 {
+        let mut m = t.clone();
+        rng.mutate(&mut m, 50);
+        arr.extend(m);
+    }
+    let fa = dir.join("mixed.fa");
+    fs::write(&fa, format!(">mixed\n{}\n", String::from_utf8(arr.clone()).unwrap())).unwrap();
+    let tmpl = dir.join("t.fa");
+    fs::write(&tmpl, format!(">mono\n{}\n", String::from_utf8(t).unwrap())).unwrap();
+    let prefix = dir.join("out");
+    let out = run(&["-i", fa.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "-t", "1", "--templates", tmpl.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let row = &read_tsv(&prefix.with_extension("summary.tsv"))[0];
+    assert_eq!(row["phase_expert"], "mixed", "{:?}", row);
+    assert!(row["structure"].split(',').any(|f| f == "mixed"), "structure {:?}", row["structure"]);
+    let mp: usize = row["mono_period"].parse().unwrap();
+    assert!((170..=186).contains(&mp), "mono_period {} must be the long repeat's", mp);
+    let leaves: Vec<HashMap<String, String>> = read_tsv(&prefix.with_extension("monomers.tsv"))
+        .into_iter()
+        .filter(|r| r["type"] == "base_monomer")
+        .collect();
+    let len = |r: &HashMap<String, String>| r["length"].parse::<usize>().unwrap();
+    let mono: Vec<usize> = leaves.iter().filter(|r| r["source"].starts_with("template")).map(len).collect();
+    assert!(mono.iter().filter(|&&l| (170..=186).contains(&l)).count() >= 12, "family monomers {:?}", mono);
+    let short: Vec<usize> = leaves.iter().filter(|r| r["source"] == "own_in_spacer").map(len).collect();
+    assert!(short.iter().sum::<usize>() * 10 >= tel_end * 9, "own short pieces cover {} of the {}-bp 7-mer stretch", short.iter().sum::<usize>(), tel_end);
+    assert!(short.iter().all(|&l| l <= 14), "own short pieces must be the 7-mer period: {:?}", &short[..short.len().min(20)]);
+    // Leaves and flanks tile the array.
+    let leaf_bp: usize = leaves.iter().map(len).sum();
+    assert!(leaf_bp + 2 * 178 >= arr.len(), "leaves cover {} of {}", leaf_bp, arr.len());
+}

@@ -683,6 +683,38 @@ fn split_at_own_cuts(leaves: Vec<arraysplitter_rs::PhasedLeaf>, which: &str, to:
     out
 }
 
+/// A mixed array's end flanks that its own short period cuts become pieces
+/// of their own (`template_own_segment`) with leaves `own_in_spacer`: the
+/// short repeat at a read end (telomeric, say) keeps its monomers.
+fn own_segments_at_flanks(lay: &mut arraysplitter_rs::PhasedLayout, cuts: &[usize], working: &str) {
+    let mut start = 0usize;
+    let mut added = Vec::new();
+    for (pi, piece) in lay.pieces.iter().enumerate() {
+        let (a, b) = (start, start + piece.len());
+        start = b;
+        let src = &mut lay.sources[pi];
+        if src != "template_left_flank" && src != "template_right_flank" {
+            continue;
+        }
+        let lo = cuts.partition_point(|&c| c <= a);
+        let hi = cuts.partition_point(|&c| c < b);
+        if lo >= hi {
+            continue;
+        }
+        *src = "template_own_segment".to_string();
+        let mut bounds = vec![a];
+        bounds.extend_from_slice(&cuts[lo..hi]);
+        bounds.push(b);
+        for w in bounds.windows(2) {
+            added.push(arraysplitter_rs::PhasedLeaf { parent: pi, start: w[0], seq: working[w[0]..w[1]].to_string(), source: "own_in_spacer".to_string() });
+        }
+    }
+    if !added.is_empty() {
+        lay.leaves.extend(added);
+        lay.leaves.sort_by_key(|l| l.start);
+    }
+}
+
 /// Median leaf length of the array's own decomposition (recursive descent of
 /// its monomer pieces), the same value process_array reports as mono_period.
 /// 0 when there are no leaves. Used to restrict templates to the array's own
@@ -941,6 +973,7 @@ fn process_array(
                                 // The rest of a mixed array: its own short period.
                                 let own_cuts = own_leaf_cuts(&decomposition, &monomer_sources, period, method, autocorr_params);
                                 lay.leaves = split_at_own_cuts(std::mem::take(&mut lay.leaves), "spacer", "own_in_spacer", &own_cuts, &working_array);
+                                own_segments_at_flanks(&mut lay, &own_cuts, &working_array);
                             }
                             let mut flags = Shape::of(&f, working_array.len(), template.len()).flags();
                             if expert == "mixed" {
