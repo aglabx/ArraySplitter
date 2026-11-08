@@ -132,8 +132,9 @@ One row per array combining HOR-level and monomer-level statistics. Useful for o
 | `family_id` | Template the array was cut at; `-` with `--no-phase-sync` or when no template matched |
 | `phase_source` | `own_anchor` (`--no-phase-sync`), `template`, `template_hor` (HOR units snapped to the template), `template_no_cut`, `no_template_match` (no template matched: own anchor used), `no_template_of_period` (only templates of another length matched: own anchor used), `short_period` (leaf period below `--phase-min-period`: own anchor used) |
 | `template_score` | Fraction of the array's 11-mers found in its best template (k-mer expert) or alignment identity of its consensus to the template (MSA expert); `-` with `--no-phase-sync` |
-| `phase_expert` | Router decision: `kmer`, `msa`, `kmer_to_msa`, `short_period`, `no_period`; `-` with `--no-phase-sync` |
+| `phase_expert` | Router decision: `kmer`, `kmer_inverted`, `msa`, `kmer_to_msa`, `descent`, `mixed`, `short_to_long`, `short_period`, `no_period`; `-` with `--no-phase-sync` |
 | `homogeneity` | Fraction of the array's 11-mers found in its own medoid monomer (router input); `-` when not computed |
+| `structure` | What the structure model found, comma-separated: `inversion` (complete monomers on both strands), `inserts:N` (non-monomer stretches of ≥ half a monomer), `composite` (≥ 40% of the array in inserts: units of monomer blocks and other sequence), `self_trained` (the array's own monomer consensus was learned), `mixed` (a long repeat inside a short-period array), `tandem` (none of these); `-` when the array was not cut by the structure model |
 
 ### HORs TSV Columns (`.hors.tsv`)
 
@@ -317,10 +318,12 @@ arraysplitter -i reads.fa -o out --no-phase-sync
 | Array (router decision, `phase_expert`) | Expert |
 |---|---|
 | no period of its own (`no_period`) | none: one piece, as before |
-| own leaf is k ≥ 2 monomers of a known family (`descent`) | periodic alignment to that family's monomer |
+| own leaf is made of repeats of a known family's monomer (`descent`) | structure model with that family's monomer |
 | own leaf period < `--phase-min-period` (50 bp; telomeric, microsatellites) (`short_period`) | own anchor, no family |
+| short-period array that holds a long family repeat (`mixed`; `short_to_long` when the repeat is ≥ 80% of it) | structure model; the rest cut by the own short period |
 | long and homogeneous (`kmer`) | k-mer expert: 11-mer votes on one template monomer |
-| long and heterogeneous (`msa`) | MSA expert: every monomer aligned, with gaps, to a family consensus |
+| long and homogeneous, ≥ 5% of template 11-mers on the other strand (`kmer_inverted`) | structure model (both strands) |
+| long and heterogeneous (`msa`) | structure model with the family consensus |
 
 *Homogeneity* (`homogeneity` column) is the fraction of the array's 11-mers found in its own medoid monomer. An array
 is heterogeneous when it is below `--router-homogeneity` (0.15) or when the v1.9 router cut it with the
@@ -336,6 +339,42 @@ supported (≥ 5 leaves of its seed array, or user-given), and a sample window a
 identity ≥ 0.60 and a cost ≥ 0.08 edits per base below the same window shuffled. The shortest qualifying template
 wins. (The shuffled-null gain alone does not separate true from false descent: a 56-bp piece of the CEN178 monomer
 gains 0.09 on *A. thaliana* reads; the whole-multiple and support conditions reject it.)
+
+### Structure model: checked assumptions (default; `--no-structure` restores the v1.11 experts)
+
+The plain tandem model assumes that an array is one repeat, on one strand, of copies close to one consensus,
+with nothing else in between. Real arrays break each of these: inverted blocks, heterogeneous HORs whose monomers
+belong to a subfamily far from any other array's consensus, inserts of other sequence, units made of monomer
+blocks plus other sequence, and short-period arrays that also hold a long repeat. The structure model drops these
+assumptions and the router checks them, so each array goes to the model that fits it.
+
+The model (`periodic.rs`, `structure.rs`) is one path through monomer cycles on **both strands** (each strand has
+its own node "template position 0"; passing between the nodes, an inversion at a monomer boundary, costs 6 edits,
+less than opening a spacer), with a **spacer** (background) state at 0.45 edits per base. A complete *turn* runs
+from one crossing of position 0 to the next; on the reverse strand that is the same template boundary.
+- **Self-training (hard EM).** Complete turns start at position 0, so they are phased samples of the array's own
+  monomers. Their consensus (reverse turns complemented) is added as a variant and the array is aligned again while
+  the cost drops (2 rounds, learned on at most 60 kb). A learned consensus outside 0.8–1.25× the template length
+  is dropped: the column majority of turns that do not share coordinates collapses to a few columns, and a short
+  cycle aligns to anything.
+- **Significance, not thresholds on identity.** A shuffled array gives no complete turn at the spacer price (0 of
+  18 cat113 arrays), so many complete turns mean the family's repeat, however diverged. Lowering the spacer price
+  instead would lose real monomers: at 0.42, 19% of the nhmmer-called cat monomers fall to the spacer.
+
+The router's checks:
+- **Descent** (own leaf made of a family's monomers): a supported family (≥ 5 leaves, or user-given) of length
+  22 ≤ L ≤ own period / 1.8 whose self-trained two-strand alignment of a sample (three own periods, ≤ 20 kb) has
+  complete turns over ≥ 25% of it, at least half of them chained (one ends where the next starts), and (almost)
+  none in the sample shuffled. The own period need not be a multiple of L, so units of k monomers plus other
+  sequence qualify. The chained-turn rule rejects a fragment of the unit: a 269-bp piece of the 498-bp
+  *A. thaliana* 5S rDNA unit gives one turn per unit, each followed by spacer. The shortest qualifying family wins.
+- **Inversion in a homogeneous array**: ≥ 5% (and ≥ 20) of the template 11-mer hits on the other strand.
+- **Long repeat in a short-period array**: a long family sharing ≥ 1% of the array's 11-mers gives ≥ 4 chained
+  complete turns on a sample (the array up to 60 kb, else three 20-kb windows) and none on it shuffled.
+
+Leaves of the structure model: complete turns (`template`, or `template_rc` on the reverse strand; sequences stay
+in array orientation), `spacer` pieces (non-monomer sequence), and in a mixed array `own_in_spacer` pieces (the
+spacer cut by the array's own short period). `mono_period` is the median complete turn.
 
 ### k-mer expert (homogeneous arrays)
 
@@ -407,28 +446,53 @@ Things to know:
 ### Validation
 
 Domestic cat 113-bp heterogeneous HOR fields (`scripts/benchmark/cat113/`, nhmmer monomer calls as reference,
-D = 32000; Table 5 columns at D = 5000 / 32000):
+D = 32000; Table 5 columns at D = 5000 / 32000; `scripts/benchmark/cat113/exceptions_report.py` collects the
+fields without a 113-bp unit):
 
-| | v1.9.1 (= `--no-phase-sync`) | v1.11.0 default |
-|---|---|---|
-| fields with a 108–116-bp unit, pat / mat | 29, 30 / 38, 39 | 35, 35 / 48, 48 |
-| fields with a nested HOR (≥ 300 bp over 108–116 bp), pat / mat | 7, 10 / 5, 8 | 9, 12 / 11, 14 |
-| 108–116-bp units as % of nhmmer calls (D = 32000), pat / mat | 119.1 / 104.6 | 100.6 / 91.2 |
-| boundaries within 5 bp of nhmmer, one offset per field, pat / mat | 53.8% / 55.5% | 83.4% / 83.7% |
-| the same with **one offset for all fields** (shared phase), pat / mat | 26.6% / 21.0% | 77.7% / 79.2% |
-| distinct per-field phase offsets, pat / mat | 23 of 30 / 29 of 39 | 4 of 35 / 4 of 48 (19–21 bp) |
-| monomers not placed in the field | 22 / 67 | 0 / 0 |
+| | v1.9.1 (= `--no-phase-sync`) | `--no-structure` | v1.11.0 default (structure model) |
+|---|---|---|---|
+| fields with a 108–116-bp unit, pat / mat | 29, 30 / 38, 39 | 35, 35 / 48, 48 | **41, 41 / 51, 51** (all) |
+| fields with a nested HOR (≥ 300 bp over 108–116 bp), pat / mat | 7, 10 / 5, 8 | 9, 12 / 11, 14 | 15, 18 / 13, 16 |
+| 108–116-bp units as % of nhmmer calls (D = 32000), pat / mat | 119.1 / 104.6 | 100.6 / 91.2 | 130.1 / 153.6 |
+| boundaries within 5 bp of nhmmer, one offset per field, pat / mat | 53.8% / 55.5% | 83.4% / 83.7% | 70.0% / 60.3% |
+| the same with **one offset for all fields** (shared phase), pat / mat | 26.6% / 21.0% | 77.7% / 79.2% | 65.4% / 57.7% |
+| one offset for all fields, sign per field **and nhmmer strand**, pat / mat | – | 77.7% / 79.2% | 72.4% / 65.4% |
+| the same on the 83 fields both cut at 108–116 bp | – | 78.3% (36,993 boundaries) | **79.8%** (41,525) |
+| distinct per-field phase offsets, pat / mat | 23 of 30 / 29 of 39 | 4 of 35 / 4 of 48 | 4 of 41 / 4 of 51 (16–21 bp) |
+| monomers not placed in the field | 22 / 67 | 0 / 0 | 0 / 0 |
 
-Fields still without a 108–116-bp unit: the E3 fields, whose 1409-bp unit is a composite (a block of 3–4 113-bp
-monomers in ~1 kb of other sequence, so 1409 is its honest period); short HOR fields whose diverged monomers half
-fall to the spacer against a single family consensus (pat B1); the mat F1 field (482-bp units, not a whole number
-of 112-bp monomers); and a field whose own period is an 11-bp microsatellite.
+How to read the structure-model column. The unit counts exceed nhmmer because the E3 fields are HORs of ~12
+strongly diverged monomers per 1409-bp unit, of which nhmmer calls 2.4–4.4; the self-trained model cuts all of them
+(a shuffled E3 gives no complete turn). Those cuts have no nhmmer boundary nearby, and neither do the 7-bp pieces of
+the A1 field's GT-rich stretch, so the all-field shares drop. Monomers on both strands in one field (inversions,
+`template_rc`) are cut at the same template position, which nhmmer reports from opposite ends; the strand-aware row
+corrects for that. On the fields both modes cut at 108–116 bp it is 79.8% vs 78.3%, with 12% more matched
+boundaries; 2 of 83 fields lose more than 10 points (pat B2, mat E2 2110 bp).
 
-*A. thaliana*, 58,639 CEN178 reads (c0 = 81×): 76.2% of monomer occurrences fall in forms seen ≥ 41× (v1.9.1:
-62.7%; k-mer expert for every array: 76.6%); 290 reads whose own leaf was a dimer descend to the 178-bp family;
-every CEN178 family at one phase. Zebra finch panel: 305 arrays to the k-mer expert, 6 by descent, 7 to the MSA
-expert, 111 short-period arrays on their own anchor; `--templates` with the written file reproduces the run;
-1.35× the `--no-phase-sync` time.
+The five fields that `--no-structure` leaves without a 113-bp unit, and what the structure model found
+(`structure` column):
+- **A1** (pat, mat): 10 monomers after 2.4 kb of GT-rich low-complexity sequence; the own period is that stretch's
+  11 bp. Now `mixed`: the family cuts the monomers, the own short period the rest.
+- **A2** (pat): a 213-bp insert; two pieces of 211 and 213 bp moved the median to 117. Now 115.
+- **B1** (pat): an inversion (15 monomers on −, then 29 on +), so the − block was a flank. Now
+  `inversion,inserts:5`.
+- **E3** (pat ×2, mat): a HOR of ~12 diverged monomers (subfamily) per 1409 bp; the family consensus from other
+  fields reached a third of them. Self-trained: 3–11% spacer instead of 33–59%, mono_period 114–116.
+- **F1** (mat): units of 3941 bp: 4 monomers on −, 9 on +, then ~2 kb of other sequence; the own leaf was a 496-bp
+  block. Now `inversion,inserts:189,composite` at 112 bp (53% spacer, the non-monomer part of each unit).
+
+*A. thaliana*, 58,639 CEN178 reads (c0 = 81×). Share of monomer occurrences in forms seen ≥ 41×: v1.9.1 62.7%;
+`--no-structure` 76.2%; structure model 75.8%, with 26k more leaves and 5k more occurrences in frequent forms.
+By router group (same reads, exact strand-canonical forms): 731 reads with an inverted block (`kmer_inverted`)
+went from 54k to 97k leaves (+19k in frequent forms; the inverted halves were flanks); 77 short-period reads that
+hold CEN178 (`mixed`) lost 8.8k frequent occurrences, mostly 7-bp pieces of their short repeat, and the remaining
+short-period reads lost 3.8k because those forms became rarer; the 54,275 k-mer reads are unchanged (+2k).
+Descent: 370 reads (290 with `--no-structure`). Zebra finch panel: 305 k-mer, 6 descent, 7 msa / kmer_to_msa,
+100 short-period arrays on their own anchor, 9 arrays of the 191-bp satellite whose own decomposition reported a
+spurious < 50-bp period now cut at 191 bp (`short_to_long`), 2 `mixed`; `--templates` with the written file
+reproduces the run. Time vs `--no-structure`: 1.4× (zebra finch 71 vs 50 s at 4 threads; *A. thaliana* 5:46 vs
+4:06 at 32 threads, on a loaded host). `--no-structure` output is byte-identical to the previous v1.11 router on
+the cat benchmark, and `--no-phase-sync` to v1.9.1 (apart from the new summary column).
 
 ## Methods
 
@@ -475,6 +539,7 @@ Options:
   --phase-model <M>        router (default), kmer or msa (force one expert)
   --phase-min-period <N>   Shorter leaf periods keep their own anchor [default: 50]
   --router-homogeneity <F> Below this homogeneity an array goes to the MSA expert [default: 0.15]
+  --no-structure           v1.11 experts: one strand, family template only, descent only to a whole multiple
   --stats                  Print detailed statistics
   --top-outliers <N>       Number of outliers to show [default: 10]
   -V, --version            Print version
@@ -489,6 +554,11 @@ Options:
   share one phase (boundaries within 5 bp of nhmmer with one offset for all fields: 78–79%, v1.9.1: 21–27%) and
   35 / 48 of 41 / 51 fields reach the 113-bp monomer (v1.9.1: 30 / 39). Also: partial HOR pieces (`template_hor_partial`), gap units filled with own boundaries (`own_in_gap`),
   `mono_period` as the median leaf length, new `.summary.tsv` columns `phase_expert` and `homogeneity`.
+  The **structure model** (default; `--no-structure` for the router above) checks the plain tandem assumptions and
+  routes around them: both strands in one periodic alignment (inversions), the array's own monomer consensus
+  learned from its turns (subfamily HORs), spacer for inserts and composite units, descent by turn significance
+  rather than whole multiples, and long repeats inside short-period arrays. All 41 / 51 cat fields reach the
+  113-bp monomer; new `.summary.tsv` column `structure`.
 - **v1.10.0** makes family phase the default. On 58,639 *A. thaliana* CEN178 reads every CEN178 family is cut at
   one phase, within 1 bp for 178- vs 179-bp variants (the four phases reported for the first draft are gone), and 76.6% of monomer occurrences fall in forms
   seen at least ½·c0 = 41 times (v1.9.1 own anchors: 62.7%). The default run takes 1.27× the `--no-phase-sync`

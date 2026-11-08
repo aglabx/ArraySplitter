@@ -5,7 +5,7 @@
 # Until v1.10.0 this was the default mode and this file was zfinch_iter2.manifest.tsv
 # (post-iter-5 schema, locked 2026-05-21). The rows are the same outputs; v1.10.0
 # only added the three trailing summary.tsv columns (own_anchor rows); v1.11.0
-# adds two more (phase_expert, homogeneity: "-"). Columns 1-25 of summary.tsv
+# adds three more (phase_expert, homogeneity, structure: "-"). Columns 1-25 of summary.tsv
 # and the other four files are byte-identical to v1.9.1.
 #
 # Layered history (each entry below is byte-stable against the prior step
@@ -61,6 +61,6 @@
 # Columns: extension<TAB>md5<TAB>size_bytes<TAB>line_count
 .decomposed.fasta	d013efdb4c846614af079546898eb3fa	60488876	858
 .lengths	f507a57087175479194c104ff6186a1a	1381261	858
-.summary.tsv	e9589351a4dbc13c7728a48e02d4fc67	1662047	430
+.summary.tsv	c81911d7e5e2174d12ee1c1917828338	1662915	430
 .hors.tsv	e46df6937de961a74dcebf877314d035	106806566	444346
 .monomers.tsv	60c58a8c5f91091e488c3eefc5a375da	114961382	511366

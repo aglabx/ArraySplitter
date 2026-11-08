@@ -5,7 +5,15 @@
 # The own-anchor outputs that this file locked before are now in
 # zfinch_own_anchor.manifest.tsv (run with --no-phase-sync).
 #
-# Default-mode outputs on this panel (phase router, v1.11.0): 27 families
+# Relocked for the structure model (v1.11.0 default; --no-structure gives the
+# previous rows): experts 305 kmer, 6 descent, 3 kmer_to_msa, 4 msa, 100
+# short_period, 9 short_to_long (191-bp satellite arrays whose own
+# decomposition found a spurious short period), 2 mixed; new summary column
+# `structure`. Templates are unchanged (pass 1 is the same). Rows from aglab0
+# (input md5 db4f049d..., -t 4); rerunning with the written templates
+# reproduces all five files byte for byte.
+#
+# Earlier lock (phase router, v1.11.0 before the structure model): 27 families
 # (.templates.fasta); experts: 305 kmer, 6 descent, 3 kmer_to_msa, 4 msa, 111
 # short_period (own anchor, leaf period < 50 bp). The msa expert cuts by
 # wrap-around alignment to the periodic template (periodic.rs). Phased arrays
@@ -28,9 +36,9 @@
 # diffs the binary's output against the rows below.
 #
 # Columns: extension<TAB>md5<TAB>size_bytes<TAB>line_count
-.decomposed.fasta	cfba78ba2d9d6218dcf42307b638d7a3	60489992	858
-.lengths	de4af6c9a340c20f62649983abf50650	1335693	858
-.summary.tsv	c3c17162771eadfbc31c804c6ae6533b	1677190	430
-.hors.tsv	d96bd9edb501a7ddd8eb7ab71193a323	104099994	426686
-.monomers.tsv	b5f2726e02eeca10b4c23ff20da5ce16	114965853	511578
+.decomposed.fasta	36d0eceb898a3aae51c8eddec1bbbf60	60487434	858
+.lengths	8d15b0d9ab75d5daa2b80f89e05b06e1	1323375	858
+.summary.tsv	a7a3e0b0a1a526d6661541ef2b5c62b4	1675519	430
+.hors.tsv	b7bdf9a22a0f3bf21cc81e412dc9309d	102888862	417351
+.monomers.tsv	7df26100ed11596607d95e26267c5116	114712155	511539
 .templates.fasta	ae71151bc5abb5dc5a0c4093a89197f0	31431	54
