@@ -21,8 +21,10 @@ use arraysplitter_rs::{
     decompose::is_canonical_orientation,
     recursive_hor::{RecursiveResult, decompose_hors_to_base, recursive_result_from_leaves, DEFAULT_MIN_SUBMONOMER_LEN},
     config::{AutocorrParams, PeriodFinder},
+    constellation::LevelRegime,
+    phase_msa::{best_family, build_msa_templates, extend_msa_templates, msa_cuts, place, star_consensus, MsaCandidate, MIN_ARRAY_IDENTITY},
     phase_template::{
-        build_templates, layout_from_template, TemplateCandidate, TemplateSet,
+        build_templates, fill_gaps_with_own_cuts, layout_from_cuts, layout_from_template, TemplateCandidate, TemplateMatch, TemplateSet,
         DEFAULT_FAMILY_SCORE, DEFAULT_MIN_TEMPLATE_SCORE,
     },
 };
@@ -249,12 +251,51 @@ struct Args {
     /// array to be assigned to that family. Used with --templates / --phase-sync.
     #[arg(long, default_value_t = DEFAULT_MIN_TEMPLATE_SCORE)]
     template_min_score: f64,
+
+    /// Which expert finds family phase: `router` (default) sends arrays with
+    /// a short leaf period to their own anchor, long homogeneous arrays to the
+    /// k-mer expert (11-mer votes on a template; falls back to msa when no
+    /// template matches) and long heterogeneous arrays (cut by the v1.9
+    /// constellation) to the msa expert (star-MSA consensus templates, every
+    /// monomer placed by gapped alignment). `kmer` / `msa` force one expert.
+    #[arg(long, default_value = "router")]
+    phase_model: String,
+
+    /// Arrays whose own leaf period is shorter than this (bp) are not phased:
+    /// they keep their own anchor (phase_source = short_period).
+    #[arg(long, default_value_t = 50)]
+    phase_min_period: usize,
+
+    /// Router threshold: long arrays whose homogeneity (fraction of their
+    /// 11-mers found in their own medoid monomer) is below this, or that the
+    /// v1.9 router cut with the constellation, go to the msa expert.
+    /// Default 0.15 (calibrated: cat 113-bp heterogeneous fields have median
+    /// 0.04; zebra finch and A. thaliana CEN178 arrays median 0.61).
+    #[arg(long, default_value_t = 0.15)]
+    router_homogeneity: f64,
+}
+
+/// How family templates are matched and how cuts are placed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PhaseModel {
+    /// Route each array to an expert: short period -> own anchor; long and
+    /// homogeneous -> kmer (falls back to msa); long and heterogeneous -> msa.
+    Router,
+    /// Force the k-mer expert for every long array.
+    Kmer,
+    /// Force the MSA expert for every long array.
+    Msa,
 }
 
 /// Family templates in use for this run (`--templates` / `--phase-sync`).
 struct PhaseConfig {
     templates: TemplateSet,
     min_score: f64,
+    model: PhaseModel,
+    /// Arrays whose own leaf period is shorter are cut at their own anchor.
+    min_period: usize,
+    /// Router: arrays with homogeneity below this go to the msa expert.
+    route_homogeneity: f64,
 }
 
 /// Input record for workers
@@ -305,11 +346,15 @@ struct OutputRecord {
     /// own_anchor | template | template_hor | template_no_cut | no_template_match | no_template_of_period
     phase_source: String,
     template_score: Option<f64>,
+    /// Expert the router used: - | no_period | short_period | kmer | kmer_to_msa | msa
+    phase_expert: String,
+    /// Router input: fraction of the array's 11-mers in its own medoid monomer.
+    homogeneity: Option<f64>,
 }
 
 /// Own-anchor decomposition: (pieces, cut_sequence, period, autocorr_period,
-/// autocorr_value, piece sources).
-type OwnTuple = (Vec<String>, String, usize, Option<usize>, Option<f64>, Vec<String>);
+/// autocorr_value, piece sources, top-level regime of the autocorr router).
+type OwnTuple = (Vec<String>, String, usize, Option<usize>, Option<f64>, Vec<String>, Option<LevelRegime>);
 
 /// The array's own decomposition (no templates) on the strand it is given.
 fn own_decompose(
@@ -332,6 +377,7 @@ fn own_decompose(
                 result.autocorr_period,
                 result.autocorr_value,
                 result.monomer_sources,
+                result.regime,
             )
         }
         _ => {
@@ -363,6 +409,7 @@ fn own_decompose(
                 None,
                 None,
                 Vec::new(),
+                None,
             )
         }
     }
@@ -386,12 +433,21 @@ struct OwnDecomp {
     /// Median leaf length of the own decomposition (set after pass 1's
     /// recursive descent; 0 = no leaves).
     leaf_period: usize,
+    /// Phase unit of the array for family building: star-MSA consensus of
+    /// the own leaves (msa expert) or their medoid (kmer expert), canonical strand.
+    consensus: Option<String>,
+    /// Top-level regime of the autocorr router.
+    regime: Option<LevelRegime>,
+    /// Some own leaf was cut by the heterogeneous constellation (v1.9).
+    leaf_heterogeneous: bool,
+    /// [`homogeneity`] of the array (None when it has no medoid leaf).
+    homogeneity: Option<f64>,
 }
 
 impl OwnDecomp {
     /// `None` when the pieces do not tile `working` (then pass 2 recomputes).
     fn capture(own: &OwnTuple, working: &str, reversed: bool) -> Option<Self> {
-        let (pieces, cut, period, ac_p, ac_v, sources) = own;
+        let (pieces, cut, period, ac_p, ac_v, sources, regime) = own;
         if pieces.iter().map(|p| p.len()).sum::<usize>() != working.len() || pieces.concat() != working {
             return None;
         }
@@ -424,6 +480,10 @@ impl OwnDecomp {
             autocorr_period: *ac_p,
             autocorr_value: *ac_v,
             leaf_period: 0,
+            consensus: None,
+            regime: *regime,
+            leaf_heterogeneous: false,
+            homogeneity: None,
         })
     }
 
@@ -451,7 +511,7 @@ impl OwnDecomp {
             sources.reverse();
         }
         let pieces = bounds.iter().map(|&(s, e)| working[s..e].to_string()).collect();
-        (pieces, self.cut_sequence.clone(), self.period, self.autocorr_period, self.autocorr_value, sources)
+        (pieces, self.cut_sequence.clone(), self.period, self.autocorr_period, self.autocorr_value, sources, self.regime)
     }
 }
 
@@ -492,12 +552,52 @@ fn classify_pieces(decomposition: &[String], monomer_sources: &[String], period:
     }).collect()
 }
 
+/// Start positions (in the pieces' coordinates) of every leaf of the own
+/// decomposition: recursive descent of the monomer pieces, as v1.9.x does.
+/// Leaves tile their piece, so starts are cumulative lengths inside it.
+fn own_leaf_cuts(pieces: &[String], sources: &[String], period: usize, method: &str, params: &AutocorrParams) -> Vec<usize> {
+    own_leaves(pieces, sources, period, method, params).0
+}
+
+/// Own leaf boundaries (see [`own_leaf_cuts`]), leaf sequences and leaf sources.
+fn own_leaves(pieces: &[String], sources: &[String], period: usize, method: &str, params: &AutocorrParams) -> (Vec<usize>, Vec<String>, Vec<String>) {
+    let types = classify_pieces(pieces, sources, period, method);
+    let mut starts = Vec::with_capacity(pieces.len());
+    let mut acc = 0usize;
+    for p in pieces {
+        starts.push(acc);
+        acc += p.len();
+    }
+    let hor: Vec<(usize, String)> = pieces.iter().enumerate()
+        .filter(|(i, _)| types[*i] == "monomer")
+        .map(|(i, m)| (i, m.clone()))
+        .collect();
+    let mut cuts: Vec<usize> = starts.clone();
+    cuts.push(acc);
+    let mut seqs = Vec::new();
+    let mut leaf_sources = Vec::new();
+    if !hor.is_empty() {
+        let rec = decompose_hors_to_base(&hor, DEFAULT_MIN_SUBMONOMER_LEN, params);
+        let mut cursor: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for leaf in &rec.base_monomers {
+            let c = cursor.entry(leaf.hor_idx).or_insert(starts[leaf.hor_idx]);
+            cuts.push(*c);
+            *c += leaf.sequence.len();
+        }
+        leaf_sources = rec.base_monomers.iter().map(|m| m.source.clone()).collect();
+        seqs = rec.base_monomers.into_iter().map(|m| m.sequence).collect();
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    (cuts, seqs, leaf_sources)
+}
+
 /// Median leaf length of the array's own decomposition (recursive descent of
 /// its monomer pieces), the same value process_array reports as mono_period.
 /// 0 when there are no leaves. Used to restrict templates to the array's own
 /// monomer period.
 fn own_leaf_period(own: &OwnTuple, method: &str, params: &AutocorrParams) -> usize {
-    let (pieces, _, period, _, _, sources) = own;
+    let (pieces, _, period, _, _, sources, _) = own;
     let types = classify_pieces(pieces, sources, *period, method);
     let hor: Vec<(usize, String)> = pieces.iter().enumerate()
         .filter(|(i, _)| types[*i] == "monomer")
@@ -544,6 +644,9 @@ fn process_array(
     // with HOR reads than the 178-bp monomer template, but cutting 178-bp
     // monomers on its lattice turns HOR units into leaves.
     let mut unmatched: Option<(&'static str, f64)> = None;
+    let mut expert: &'static str = "-";
+    let mut homogeneity_out: Option<f64> = None;
+    let mut expert_model = PhaseModel::Kmer;
     let matched = match phase {
         None => None,
         Some(p) => {
@@ -553,15 +656,98 @@ fn process_array(
             let fits = |t: &arraysplitter_rs::PhaseTemplate| {
                 leaf_period > 0 && t.len() * 5 >= leaf_period * 4 && t.len() * 4 <= leaf_period * 5
             };
-            match p.templates.assign_where(&array_upper, fits) {
-                Some(m) if m.score >= p.min_score => Some((p, m)),
-                m_fit => {
-                    let any = p.templates.assign(&array_upper);
-                    unmatched = Some(match any {
-                        Some(a) if a.score >= p.min_score => ("no_template_of_period", a.score),
-                        _ => ("no_template_match", m_fit.or(any).map_or(0.0, |m| m.score)),
-                    });
-                    None
+            let try_kmer = || -> Result<TemplateMatch, (&'static str, f64)> {
+                match p.templates.assign_where(&array_upper, fits) {
+                    Some(m) if m.score >= p.min_score => Ok(m),
+                    m_fit => {
+                        let any = p.templates.assign(&array_upper);
+                        Err(match any {
+                            Some(a) if a.score >= p.min_score => ("no_template_of_period", a.score),
+                            _ => ("no_template_match", m_fit.or(any).map_or(0.0, |m| m.score)),
+                        })
+                    }
+                }
+            };
+            // The array's consensus (canonical strand) is aligned to the
+            // families; identity, not shared k-mers, decides.
+            let try_msa = || -> Result<TemplateMatch, (&'static str, f64)> {
+                let consensus = cached.and_then(|c| c.consensus.clone()).or_else(|| {
+                    let (_, leaves, _) = own_leaves(&own_canon.0, &own_canon.5, own_canon.2, method, autocorr_params);
+                    star_consensus(&leaves.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+                });
+                let cons = consensus.ok_or(("no_template_match", 0.0))?;
+                match best_family(&cons, &p.templates, true) {
+                    Some((i, id, rev, _)) if id >= MIN_ARRAY_IDENTITY => {
+                        Ok(TemplateMatch { template_idx: i, reverse: rev != canonical_reversed, score: id })
+                    }
+                    fit_best => {
+                        let any = best_family(&cons, &p.templates, false);
+                        Err(match any {
+                            Some(a) if a.1 >= MIN_ARRAY_IDENTITY => ("no_template_of_period", a.1),
+                            _ => ("no_template_match", fit_best.or(any).map_or(0.0, |m| m.1)),
+                        })
+                    }
+                }
+            };
+            let no_period = own_canon.2 >= array_len || leaf_period == 0;
+            if no_period {
+                expert = "no_period";
+                unmatched = Some(("no_template_match", 0.0));
+                None
+            } else if leaf_period < p.min_period {
+                expert = "short_period";
+                unmatched = Some(("short_period", 0.0));
+                None
+            } else {
+                let (leaf_het, homog) = match cached {
+                    Some(c) => (c.leaf_heterogeneous, c.homogeneity),
+                    None => {
+                        let (_, seqs, srcs) = own_leaves(&own_canon.0, &own_canon.5, own_canon.2, method, autocorr_params);
+                        let refs: Vec<&str> = seqs.iter().map(|s| s.as_str()).collect();
+                        let h = medoid_leaf(&refs).map(|(m, _)| homogeneity(&canonical, &m));
+                        (srcs.iter().any(|s| s == "constellation_anchor"), h)
+                    }
+                };
+                homogeneity_out = homog;
+                let heterogeneous = own_canon.6 == Some(LevelRegime::HeterogeneousConstellation)
+                    || leaf_het
+                    || homog.map_or(false, |h| h < p.route_homogeneity);
+                let first = match p.model {
+                    PhaseModel::Kmer => PhaseModel::Kmer,
+                    PhaseModel::Msa => PhaseModel::Msa,
+                    PhaseModel::Router => if heterogeneous { PhaseModel::Msa } else { PhaseModel::Kmer },
+                };
+                let outcome = match first {
+                    PhaseModel::Msa => {
+                        expert = "msa";
+                        try_msa().map(|m| (m, PhaseModel::Msa))
+                    }
+                    _ => match try_kmer() {
+                        Ok(m) => {
+                            expert = "kmer";
+                            Ok((m, PhaseModel::Kmer))
+                        }
+                        Err(e) if p.model == PhaseModel::Router => {
+                            // Homogeneous by the v1.9 router, but no template
+                            // shares enough 11-mers: let the msa expert try.
+                            expert = "kmer_to_msa";
+                            try_msa().map(|m| (m, PhaseModel::Msa)).map_err(|e2| if e2.1 >= e.1 { e2 } else { e })
+                        }
+                        Err(e) => {
+                            expert = "kmer";
+                            Err(e)
+                        }
+                    },
+                };
+                match outcome {
+                    Ok((m, model)) => {
+                        expert_model = model;
+                        Some((p, m))
+                    }
+                    Err(e) => {
+                        unmatched = Some(e);
+                        None
+                    }
                 }
             }
         }
@@ -583,7 +769,7 @@ fn process_array(
             None => own_decompose(&working_array, predefined_cuts, depth, verbose, method, max_period, autocorr_params),
         }
     };
-    let (mut decomposition, mut cut_sequence, mut period, autocorr_period, autocorr_value, mut monomer_sources) = own;
+    let (mut decomposition, mut cut_sequence, mut period, autocorr_period, autocorr_value, mut monomer_sources, _) = own;
 
     // --- Family template: re-cut at template position 0 ---
     let (family_id, phase_source, template_score) = match (phase, matched) {
@@ -594,7 +780,28 @@ fn process_array(
         }
         (Some(_), Some((p, m))) => {
             let template = &p.templates.templates[m.template_idx];
-            let layout = layout_from_template(&working_array, &decomposition, period, template);
+            let mut layout = match expert_model {
+                PhaseModel::Kmer | PhaseModel::Router => layout_from_template(&working_array, &decomposition, period, template),
+                PhaseModel::Msa => {
+                    // Every own leaf is aligned to the family consensus; its cut
+                    // is where consensus position 0 falls.
+                    let (own_cuts, _, _) = own_leaves(&decomposition, &monomer_sources, period, method, autocorr_params);
+                    let intervals: Vec<(usize, usize)> = own_cuts.windows(2).map(|w| (w[0], w[1])).collect();
+                    let t = template.seq.as_bytes();
+                    let cuts: Vec<usize> = msa_cuts(working_array.as_bytes(), &intervals, t).into_iter().map(|c| c.0).collect();
+                    layout_from_cuts(&working_array, &decomposition, period, template.len(), cuts, |s: &[u8]| {
+                        place(s, t).map_or(0.0, |x| x.identity)
+                    })
+                }
+            };
+            if layout.leaves.iter().any(|l| l.source == "template_gap") {
+                // Where the template could not place cuts, use the array's own
+                // leaf boundaries (own anchor / constellation of v1.9.x).
+                let cuts = own_leaf_cuts(&decomposition, &monomer_sources, period, method, autocorr_params);
+                layout.leaves = fill_gaps_with_own_cuts(
+                    std::mem::take(&mut layout.leaves), &cuts, template.len(), &working_array,
+                );
+            }
             let source = if layout.sources.len() == 1 && layout.sources[0] == "template_flank_no_cut" {
                 "template_no_cut"
             } else if layout.hor_snapped {
@@ -793,6 +1000,8 @@ fn process_array(
         family_id,
         phase_source,
         template_score,
+        phase_expert: expert.to_string(),
+        homogeneity: homogeneity_out,
     }
 }
 
@@ -801,11 +1010,17 @@ fn process_array(
 /// within 20% of the median leaf length. A real leaf is used rather than the
 /// positional consensus, which degrades after the first indel.
 fn template_candidate(rec: &OutputRecord) -> Option<TemplateCandidate> {
-    let leaves = &rec.recursive_result.base_monomers;
+    let leaves: Vec<&str> = rec.recursive_result.base_monomers.iter().map(|m| m.sequence.as_str()).collect();
+    medoid_leaf(&leaves).map(|(seq, support)| TemplateCandidate { array_id: rec.header.clone(), seq, support })
+}
+
+/// Medoid (least total edit distance) of up to 20 evenly sampled leaves within
+/// 20% of the median leaf length, and the number of such leaves.
+fn medoid_leaf(leaves: &[&str]) -> Option<(String, usize)> {
     if leaves.len() < 3 {
         return None;
     }
-    let mut lens: Vec<usize> = leaves.iter().map(|m| m.sequence.len()).collect();
+    let mut lens: Vec<usize> = leaves.iter().map(|m| m.len()).collect();
     lens.sort_unstable();
     let med = lens[lens.len() / 2];
     if med > MAX_ED_LEN.load(Ordering::Relaxed) {
@@ -813,7 +1028,7 @@ fn template_candidate(rec: &OutputRecord) -> Option<TemplateCandidate> {
     }
     let near: Vec<&str> = leaves
         .iter()
-        .map(|m| m.sequence.as_str())
+        .copied()
         .filter(|s| s.len() * 5 >= med * 4 && s.len() * 5 <= med * 6)
         .collect();
     if near.len() < 3 {
@@ -833,11 +1048,17 @@ fn template_candidate(rec: &OutputRecord) -> Option<TemplateCandidate> {
             best = i;
         }
     }
-    Some(TemplateCandidate {
-        array_id: rec.header.clone(),
-        seq: sample[best].to_string(),
-        support: near.len(),
-    })
+    Some((sample[best].to_string(), near.len()))
+}
+
+/// Homogeneity of an array: the fraction of its 11-mers found in its own
+/// medoid leaf. Arrays of near-identical monomers score high (CEN178 reads,
+/// most satellites); heterogeneous HORs of diverged monomers score low.
+fn homogeneity(array: &str, medoid: &str) -> f64 {
+    match arraysplitter_rs::PhaseTemplate::new("self", medoid, "") {
+        Ok(t) => TemplateSet::new(vec![t]).ok().and_then(|set| set.assign(array)).map_or(0.0, |m| m.score),
+        Err(_) => 0.0,
+    }
 }
 
 /// Phase sync pass 1: decompose every array with its own anchor, keep one
@@ -852,9 +1073,12 @@ fn collect_template_candidates(
     method: &str,
     max_period: usize,
     params: &AutocorrParams,
-) -> (Vec<TemplateCandidate>, Vec<Option<OwnDecomp>>, usize) {
+    model: PhaseModel,
+    min_period: usize,
+    route_homogeneity: f64,
+) -> (Vec<TemplateCandidate>, Vec<MsaCandidate>, Vec<Option<OwnDecomp>>, usize) {
     let (input_tx, input_rx) = mpsc::sync_channel::<Option<InputRecord>>(num_workers * 2);
-    type Pass1 = (usize, Option<TemplateCandidate>, Option<OwnDecomp>);
+    type Pass1 = (usize, Option<TemplateCandidate>, Option<MsaCandidate>, Option<OwnDecomp>);
     let (cand_tx, cand_rx) = mpsc::sync_channel::<Option<Pass1>>(num_workers * 2);
     let total_count = Arc::new(AtomicUsize::new(0));
     let total_bp = Arc::new(AtomicU64::new(0));
@@ -889,12 +1113,37 @@ fn collect_template_candidates(
                         &input.id, &input.sequence, &cuts, depth, false, &method, max_period, &params, None,
                         cache.as_ref(), true,
                     );
+                    // Router inputs, as process_array computes them in pass 2.
+                    let leaf_period = rec.recursive_result.median_period;
+                    let leaf_het = rec.recursive_result.base_monomers.iter().any(|m| m.source == "constellation_anchor");
+                    let long = leaf_period >= min_period && own.2 < input.sequence.len();
+                    let medoid = if long { template_candidate(&rec) } else { None };
+                    let homog = medoid.as_ref().map(|m| homogeneity(&working, &m.seq));
+                    let het = own.6 == Some(LevelRegime::HeterogeneousConstellation)
+                        || leaf_het
+                        || homog.map_or(false, |h| h < route_homogeneity);
+                    // Unit for family building: the medoid leaf for the k-mer
+                    // expert, the star-MSA consensus for the msa expert.
+                    let use_consensus = model == PhaseModel::Msa || (model == PhaseModel::Router && het);
+                    let leaves: Vec<&str> = rec.recursive_result.base_monomers.iter().map(|m| m.sequence.as_str()).collect();
+                    let consensus = if long && use_consensus { star_consensus(&leaves) } else { None };
+                    // Homogeneous arrays feed the k-mer family builder (their
+                    // medoid), heterogeneous ones the msa builder (consensus).
+                    let msa = if long && use_consensus {
+                        consensus.clone().map(|c| MsaCandidate { array_id: input.id.clone(), consensus: c, support: leaves.len() })
+                    } else {
+                        None
+                    };
                     if let Some(c) = cache.as_mut() {
                         // Same value own_leaf_period gives: process_array ran the same
                         // classification and recursive descent on these pieces.
-                        c.leaf_period = rec.recursive_result.median_period;
+                        c.leaf_period = leaf_period;
+                        c.leaf_heterogeneous = leaf_het;
+                        c.consensus = consensus;
+                        c.homogeneity = homog;
                     }
-                    tx.send(Some((input.index, template_candidate(&rec), cache))).expect("Failed to send candidate");
+                    let kmer_cand = if long && !use_consensus { medoid } else { None };
+                    tx.send(Some((input.index, kmer_cand, msa, cache))).expect("Failed to send candidate");
                 }
                 Ok(None) | Err(_) => {
                     tx.send(None).expect("Failed to send termination");
@@ -906,12 +1155,16 @@ fn collect_template_candidates(
     drop(cand_tx);
 
     let mut candidates = Vec::new();
+    let mut msa_candidates = Vec::new();
     let mut cache: Vec<Option<OwnDecomp>> = Vec::new();
     let mut seen = 0usize;
     let mut finished = 0usize;
     while finished < num_workers {
         match cand_rx.recv() {
-            Ok(Some((index, c, own))) => {
+            Ok(Some((index, c, msa, own))) => {
+                if let Some(m) = msa {
+                    msa_candidates.push(m);
+                }
                 seen += 1;
                 if cache.len() <= index {
                     cache.resize_with(index + 1, || None);
@@ -933,7 +1186,7 @@ fn collect_template_candidates(
     for w in workers {
         w.join().expect("Worker thread panicked");
     }
-    (candidates, cache, seen)
+    (candidates, msa_candidates, cache, seen)
 }
 
 /// Write templates as 2-line FASTA (`>id description` / sequence).
@@ -1414,7 +1667,7 @@ fn writer_thread(
     writeln!(fw_monomers, "array_id\ttype\tidx\tlength\tsource\ted_tmpl\ted_prev\ted_next\tperiod\tautocorr\tn_expected\ted_per_bp\tcv\tcut_sequence\torientation\tparent_idx\tsequence\tparent_level").unwrap();
 
     // Summary TSV header (one row per array with HOR and monomer statistics + consensus)
-    writeln!(fw_summary, "array_id\tarray_length\torientation\tmethod\thor_period\thor_autocorr\thor_n_monomers\thor_mean_ed_tmpl\thor_mean_ed_prev\thor_cv\thor_consensus\thor_iupac\thor_quality\tmono_period\tmono_autocorr\tmono_n_monomers\tmono_mean_ed_tmpl\tmono_mean_ed_prev\tmono_cv\tmono_consensus\tmono_iupac\tmono_quality\tcut_sequence\tperiod_classes\tstatus\tfamily_id\tphase_source\ttemplate_score").unwrap();
+    writeln!(fw_summary, "array_id\tarray_length\torientation\tmethod\thor_period\thor_autocorr\thor_n_monomers\thor_mean_ed_tmpl\thor_mean_ed_prev\thor_cv\thor_consensus\thor_iupac\thor_quality\tmono_period\tmono_autocorr\tmono_n_monomers\tmono_mean_ed_tmpl\tmono_mean_ed_prev\tmono_cv\tmono_consensus\tmono_iupac\tmono_quality\tcut_sequence\tperiod_classes\tstatus\tfamily_id\tphase_source\ttemplate_score\tphase_expert\thomogeneity").unwrap();
 
     let mut processed = 0;
     let mut finished_workers = 0;
@@ -1425,6 +1678,7 @@ fn writer_thread(
 
     // Arrays per phase_source value (reported at the end when templates are used).
     let mut phase_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut expert_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
 
     // Streaming: write each result immediately as it arrives
     loop {
@@ -1689,9 +1943,10 @@ fn writer_thread(
                         .map(|v| format!("{:.4}", v))
                         .unwrap_or_else(|| "-".to_string());
                     *phase_counts.entry(result.phase_source.clone()).or_insert(0) += 1;
+                    *expert_counts.entry(result.phase_expert.clone()).or_insert(0) += 1;
 
                     writeln!(
-                        fw_summary, "{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        fw_summary, "{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         result.header,
                         result.array_len,
                         orientation,
@@ -1720,6 +1975,8 @@ fn writer_thread(
                         result.family_id,
                         result.phase_source,
                         template_score_str,
+                        result.phase_expert,
+                        result.homogeneity.map(|v| format!("{:.4}", v)).unwrap_or_else(|| "-".to_string()),
                     ).unwrap();
                 }
 
@@ -1729,7 +1986,7 @@ fn writer_thread(
                     result.header, cut_seq, orientation, result.n_monomers, result.period, result.method
                 );
                 if templates_active {
-                    header_info.push_str(&format!(" family={} phase={}", result.family_id, result.phase_source));
+                    header_info.push_str(&format!(" family={} phase={} expert={}", result.family_id, result.phase_source, result.phase_expert));
                 }
                 writeln!(fw, ">{}", header_info).unwrap();
                 let seqs: Vec<&str> = result.monomers.iter().map(|m| m.sequence.as_str()).collect();
@@ -1787,6 +2044,8 @@ fn writer_thread(
     if templates_active {
         let parts: Vec<String> = phase_counts.iter().map(|(k, v)| format!("{} {}", v, k)).collect();
         log_info!("Phase: {}", parts.join(", "));
+        let ex: Vec<String> = expert_counts.iter().map(|(k, v)| format!("{} {}", v, k)).collect();
+        log_info!("Phase experts: {}", ex.join(", "));
         if let Some(n) = phase_counts.get("no_template_match") {
             eprintln!(
                 "{} - arraysplitter - WARNING - {} of {} arrays matched no template and were cut at their own anchor (phase_source=no_template_match in summary.tsv)",
@@ -2005,13 +2264,22 @@ fn main() {
         eprintln!("Error: --template-min-score must be in (0, 1], got {}", args.template_min_score);
         std::process::exit(2);
     }
+    let phase_model = match args.phase_model.as_str() {
+        "router" => PhaseModel::Router,
+        "kmer" => PhaseModel::Kmer,
+        "msa" => PhaseModel::Msa,
+        other => {
+            eprintln!("Error: --phase-model must be 'router', 'kmer' or 'msa', got '{}'", other);
+            std::process::exit(2);
+        }
+    };
     // Pass-1 decompositions by record index (phase sync only).
     let mut own_cache: Arc<Vec<Option<OwnDecomp>>> = Arc::new(Vec::new());
     let phase_config: Option<Arc<PhaseConfig>> = if let Some(path) = &args.templates {
         match TemplateSet::from_fasta(path) {
             Ok(set) => {
                 log_info!("Templates: {} families from {}", set.len(), path);
-                Some(Arc::new(PhaseConfig { templates: set, min_score: args.template_min_score }))
+                Some(Arc::new(PhaseConfig { templates: set, min_score: args.template_min_score, model: phase_model, min_period: args.phase_min_period, route_homogeneity: args.router_homogeneity }))
             }
             Err(e) => {
                 eprintln!("Error: {}", e);
@@ -2020,10 +2288,12 @@ fn main() {
         }
     } else if !args.no_phase_sync {
         log_info!("Phase sync pass 1: one template unit per array (turn off with --no-phase-sync)...");
-        let (cands, cache, n_arrays) = collect_template_candidates(
-            &args.input, num_workers, &predefined_cuts, depth, &method, max_period, &autocorr_params,
+        let (cands, msa_cands, cache, n_arrays) = collect_template_candidates(
+            &args.input, num_workers, &predefined_cuts, depth, &method, max_period, &autocorr_params, phase_model,
+            args.phase_min_period, args.router_homogeneity,
         );
-        log_info!("Phase sync pass 1: {} of {} arrays gave a template unit", cands.len(), n_arrays);
+        let n_units = cands.len() + msa_cands.len();
+        log_info!("Phase sync pass 1: {} of {} arrays gave a template unit", n_units, n_arrays);
         let n_cached = cache.iter().filter(|c| c.is_some()).count();
         if n_cached < n_arrays {
             log_info!("Phase sync: {} of {} decompositions reused in pass 2 (the rest do not tile their array and are recomputed)", n_cached, n_arrays);
@@ -2032,7 +2302,27 @@ fn main() {
         // No usable unit at all (e.g. only telomeric or microsatellite arrays):
         // keep going with an empty set, so every array is cut at its own anchor
         // and marked no_template_match, and say so.
-        let set = match build_templates(cands, args.template_min_score, DEFAULT_FAMILY_SCORE) {
+        let built = if phase_model != PhaseModel::Kmer {
+            // Families of homogeneous arrays first (k-mer builder, no cap), then
+            // heterogeneous consensuses on top, phased to the closest family.
+            let base = if cands.is_empty() {
+                TemplateSet::default()
+            } else {
+                build_templates(cands, args.template_min_score, DEFAULT_FAMILY_SCORE).unwrap_or_default()
+            };
+            log_info!("Phase sync: {} families from homogeneous arrays, {} heterogeneous consensuses to add", base.len(), msa_cands.len());
+            let b = if base.is_empty() { build_msa_templates(msa_cands, 5000) } else { extend_msa_templates(base, msa_cands, 5000) };
+            if b.capped > 0 {
+                eprintln!("{} - arraysplitter - WARNING - phase sync (msa): {} lowest-support arrays were not used to build families (cap 5000); they are still assigned to the families built", timestamp(), b.capped);
+            }
+            if b.unusable > 0 {
+                eprintln!("{} - arraysplitter - WARNING - phase sync (msa): {} would-be families were dropped (consensus without a unique 11-mer or < 22 bp)", timestamp(), b.unusable);
+            }
+            if b.set.is_empty() { Err("no array consensus".to_string()) } else { Ok(b.set) }
+        } else {
+            build_templates(cands, args.template_min_score, DEFAULT_FAMILY_SCORE)
+        };
+        let set = match built {
             Ok(set) => set,
             Err(e) => {
                 eprintln!(
@@ -2048,7 +2338,7 @@ fn main() {
             std::process::exit(1);
         }
         log_info!("Phase sync: {} families written to {} (reuse with --templates)", set.len(), templates_path);
-        Some(Arc::new(PhaseConfig { templates: set, min_score: args.template_min_score }))
+        Some(Arc::new(PhaseConfig { templates: set, min_score: args.template_min_score, model: phase_model, min_period: args.phase_min_period, route_homogeneity: args.router_homogeneity }))
     } else {
         None
     };

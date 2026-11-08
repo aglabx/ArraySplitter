@@ -14,6 +14,10 @@ Per lane and haplotype:
   offset      per field, the modal signed offset to the nearest nhmmer boundary is removed (one number per field);
               share within 5 / 10 bp after it; null = share of span positions within the same tolerance of a shifted
               nhmmer boundary (a random position).
+  global      one offset for all fields instead of one per field, after normalising each field's sign by its own
+              modal offset (+28 and -28 are one phase seen on opposite strands): if every field is cut at one shared
+              monomer phase, this approaches `offset`; per-field cuts at unrelated phases stay near `raw`. Also the
+              number of distinct |per-field offset| values.
   matching    nhmmer call matched when an ArraySplitter monomer has both ends within 10 bp of it (raw and after the
               field offset); recall = matched calls / calls in scored fields; precision = matched monomers / monomers
               inside the span.
@@ -137,6 +141,8 @@ def run_lane(lane, hap, seqs, calls_by_field):
     n_b = 0; n_fields = 0; unplaced = []
     matched_calls = matched_calls_off = n_calls = 0
     matched_mono = matched_mono_off = n_mono_span = 0
+    per_group = defaultdict(list)  # strand group -> [(d list, P)]
+    field_offsets = defaultdict(Counter)
     for aid, s in summ.items():
         if s["status"] != "ok":
             continue
@@ -170,6 +176,9 @@ def run_lane(lane, hap, seqs, calls_by_field):
             raw_null[t] += tot / (P - 1)
         clipped = [x for x in d if abs(x) <= P // 2]
         off = Counter(clipped).most_common(1)[0][0] if clipped else 0
+        sign = -1 if off < 0 else 1
+        per_group[0].append(([sign * x for x in d], P))
+        field_offsets[0][abs(off)] += 1
         d2 = [nearest(cb, b - off) for b in inb]
         shifted = sorted(c + off for c in cb)
         span = hi - lo + 1
@@ -228,6 +237,17 @@ def run_lane(lane, hap, seqs, calls_by_field):
         print(f"raw    within {t:>2} bp: {100 * raw_hits[t] / n_b:5.1f}%   null (random phase) {100 * raw_null[t] / n_b:5.1f}%")
     for t in TOL:
         print(f"offset within {t:>2} bp: {100 * off_hits[t] / n_b:5.1f}%   null (random position) {100 * off_null[t] / n_b:5.1f}%")
+    g_hits = {t: 0 for t in TOL}
+    for group, items in per_group.items():
+        allc = Counter(x for d, P in items for x in d if abs(x) <= P // 2)
+        goff = allc.most_common(1)[0][0] if allc else 0
+        for d, P in items:
+            for t in TOL:
+                g_hits[t] += sum(1 for x in d if abs(x - goff) <= t)
+    for t in TOL:
+        print(f"global within {t:>2} bp: {100 * g_hits[t] / n_b:5.1f}%   (one offset for all fields, sign-normalised)")
+    c = field_offsets[0]
+    print(f"|per-field offsets|: {sum(c.values())} fields, {len(c)} distinct, top {c.most_common(4)}")
     print(f"boundaries scored {n_b}; nhmmer calls {n_calls}: matched raw {matched_calls} ({100 * matched_calls / n_calls:.1f}%), "
           f"after offset {matched_calls_off} ({100 * matched_calls_off / n_calls:.1f}%); ArraySplitter monomers in span {n_mono_span}: "
           f"matched raw {matched_mono} ({100 * matched_mono / max(1, n_mono_span):.1f}%), after offset {matched_mono_off} "

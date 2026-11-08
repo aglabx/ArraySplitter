@@ -495,7 +495,16 @@ pub fn recursive_result_from_leaves(leaves: &[PhasedLeaf], period: usize) -> Rec
             }
         })
         .collect();
-    finalize_result(base_monomers, Vec::new(), if leaves.is_empty() { 0 } else { 1 })
+    let mut result = finalize_result(base_monomers, Vec::new(), if leaves.is_empty() { 0 } else { 1 });
+    // Each leaf keeps the template length as its period (the lattice it was
+    // cut on), but the array's monomer period is what the leaves measure: a
+    // 117-bp indel-variant template cutting 113-bp monomers reports 113.
+    let mut lens: Vec<usize> = leaves.iter().map(|l| l.seq.len()).collect();
+    lens.sort_unstable();
+    if !lens.is_empty() {
+        result.median_period = lens[lens.len() / 2];
+    }
+    result
 }
 
 /// Convenience wrapper for `decompose_hors_to_base` when monomers are sequentially indexed 0..N.
@@ -996,6 +1005,22 @@ fn leaf_piece_bounds(cuts: &[usize]) -> (Vec<usize>, bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn template_leaves_report_the_median_leaf_length_as_mono_period() {
+        // A 117-bp template (an indel variant) cutting 113-bp monomers: the
+        // reported monomer period is the leaves' median length, not 117.
+        let leaf = |start: usize, len: usize| crate::phase_template::PhasedLeaf {
+            parent: 1,
+            start,
+            seq: "ACGT".repeat(len / 4 + 1)[..len].to_string(),
+            source: "template".to_string(),
+        };
+        let leaves = vec![leaf(0, 113), leaf(113, 112), leaf(225, 113), leaf(338, 114)];
+        let r = super::recursive_result_from_leaves(&leaves, 117);
+        assert_eq!(r.median_period, 113);
+        assert!(r.base_monomers.iter().all(|m| m.period == 117), "per-leaf period stays the template lattice");
+    }
+
     #[test]
     fn leaf_piece_bounds_keeps_the_leading_piece() {
         let (b, lead) = super::leaf_piece_bounds(&[228, 341, 454]);

@@ -33,6 +33,8 @@ pub mod multiplet_split;
 pub mod recursive_hor;
 pub mod constellation;
 pub mod phase_template;
+pub mod align;
+pub mod phase_msa;
 
 pub use config::{AutocorrParams, PeriodFinder};
 
@@ -125,6 +127,8 @@ pub use phase_template::{
     TemplateMatch,
     TemplateSet,
     build_templates,
+    fill_gaps_with_own_cuts,
+    layout_from_cuts,
     layout_from_template,
     DEFAULT_FAMILY_SCORE,
     DEFAULT_MIN_TEMPLATE_SCORE,

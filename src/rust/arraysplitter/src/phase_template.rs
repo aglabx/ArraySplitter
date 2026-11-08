@@ -348,6 +348,38 @@ impl TemplateSet {
         self.assign_where(seq, |_| true)
     }
 
+    /// Templates for which `keep` is true that share at least one 11-mer with
+    /// `seq` (either strand), most hits first (ties: lower index). Used to
+    /// shortlist templates before aligning.
+    pub fn ranked_where<F: Fn(&PhaseTemplate) -> bool>(&self, seq: &str, keep: F) -> Vec<TemplateMatch> {
+        let t = self.templates.len();
+        let count = |s: &[u8]| -> (Vec<u32>, usize) {
+            let mut hits = vec![0u32; t];
+            let mut n = 0usize;
+            for_each_kmer(s, TEMPLATE_K, |_, code| {
+                n += 1;
+                if let Some(list) = self.index.get(&code) {
+                    for &ti in list {
+                        hits[ti as usize] += 1;
+                    }
+                }
+            });
+            (hits, n)
+        };
+        let (fwd, n1) = count(seq.as_bytes());
+        let (rev, n2) = count(get_revcomp(seq).as_bytes());
+        let n = n1.max(n2).max(1) as f64;
+        let mut out: Vec<TemplateMatch> = (0..t)
+            .filter(|&i| keep(&self.templates[i]))
+            .filter_map(|i| {
+                let (h, reverse) = if rev[i] > fwd[i] { (rev[i], true) } else { (fwd[i], false) };
+                if h == 0 { None } else { Some(TemplateMatch { template_idx: i, reverse, score: h as f64 / n }) }
+            })
+            .collect();
+        out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap().then(a.template_idx.cmp(&b.template_idx)));
+        out
+    }
+
     /// As [`assign`](Self::assign), among the templates for which `keep` is true.
     pub fn assign_where<F: Fn(&PhaseTemplate) -> bool>(&self, seq: &str, keep: F) -> Option<TemplateMatch> {
         let t = self.templates.len();
@@ -464,8 +496,7 @@ fn template_similarity(seq: &[u8], template: &PhaseTemplate) -> f64 {
 /// to the nearest leaf with that residue. Per-leaf similarity is noisy (11-mer
 /// fractions of A-copies and B-copies overlap), so only the mean over all HOR
 /// copies decides; no single boundary is placed by its own similarity.
-fn hor_phase(snapped: &[usize], cuts: &[usize], own_period: usize, seq: &[u8], template: &PhaseTemplate) -> Vec<usize> {
-    let l = template.len();
+fn hor_phase<F: Fn(&[u8]) -> f64>(snapped: &[usize], cuts: &[usize], own_period: usize, seq: &[u8], l: usize, similarity: &F) -> Vec<usize> {
     let m = ((own_period as f64) / (l as f64)).round() as usize;
     let idx: Vec<usize> = snapped.iter().filter_map(|b| cuts.binary_search(b).ok()).collect();
     if m < 2 || idx.is_empty() || cuts.len() < 2 {
@@ -484,7 +515,7 @@ fn hor_phase(snapped: &[usize], cuts: &[usize], own_period: usize, seq: &[u8], t
     let mut cnt = vec![0usize; m];
     for i in 0..n_leaves {
         if units[i] == 1 {
-            sum[ord[i] % m] += template_similarity(&seq[cuts[i]..cuts[i + 1]], template);
+            sum[ord[i] % m] += similarity(&seq[cuts[i]..cuts[i + 1]]);
             cnt[ord[i] % m] += 1;
         }
     }
@@ -534,9 +565,22 @@ pub fn layout_from_template(
     own_period: usize,
     template: &PhaseTemplate,
 ) -> PhasedLayout {
-    let n = working.len();
-    let l = template.len();
     let cuts = template.phase_cuts(working.as_bytes());
+    layout_from_cuts(working, own_pieces, own_period, template.len(), cuts, |s: &[u8]| template_similarity(s, template))
+}
+
+/// [`layout_from_template`] for cuts found by any model (k-mer votes or
+/// monomer alignments, `phase_msa`). `similarity` scores one leaf against the
+/// template for choosing the HOR start ([`hor_phase`]).
+pub fn layout_from_cuts<F: Fn(&[u8]) -> f64>(
+    working: &str,
+    own_pieces: &[String],
+    own_period: usize,
+    l: usize,
+    cuts: Vec<usize>,
+    similarity: F,
+) -> PhasedLayout {
+    let n = working.len();
 
     if cuts.is_empty() {
         return PhasedLayout {
@@ -563,7 +607,10 @@ pub fn layout_from_template(
             for j in [i.wrapping_sub(1), i] {
                 if let Some(&c) = cuts.get(j) {
                     let d = (c as isize - acc as isize).unsigned_abs();
-                    if d <= l / 2 && best.map_or(true, |b| d < (b as isize - acc as isize).unsigned_abs()) {
+                    // Within 1.5 monomers: the own HOR anchor can sit on a
+                    // monomer type that is never placed (a variant far from
+                    // the family consensus); hor_phase then picks the start.
+                    if d <= l * 3 / 2 && best.map_or(true, |b| d < (b as isize - acc as isize).unsigned_abs()) {
                         best = Some(c);
                     }
                 }
@@ -573,7 +620,7 @@ pub fn layout_from_template(
             }
         }
         if !snapped.is_empty() {
-            top = hor_phase(&snapped.into_iter().collect::<Vec<_>>(), &cuts, own_period, working.as_bytes(), template);
+            top = hor_phase(&snapped.into_iter().collect::<Vec<_>>(), &cuts, own_period, working.as_bytes(), l, &similarity);
             hor_snapped = true;
         }
     }
@@ -584,23 +631,36 @@ pub fn layout_from_template(
     let mut pieces: Vec<String> = Vec::new();
     let mut sources: Vec<String> = Vec::new();
     let mut piece_starts: Vec<usize> = Vec::new();
-    if top[0] > 0 {
-        piece_starts.push(0);
-        pieces.push(working[..top[0]].to_string());
-        sources.push("template_left_flank".to_string());
+    let mut push = |a: usize, b: usize, src: &str| {
+        piece_starts.push(a);
+        pieces.push(working[a..b].to_string());
+        sources.push(src.to_string());
+    };
+    // With HOR units, the whole monomers between the array end and the first
+    // (last) HOR boundary form a template_hor_partial monomer piece, and only
+    // the partial monomer at the very end is a flank: leaves never have a
+    // flank parent and children tile their parent (check_tiling.py).
+    let first = top[0];
+    let lead = if hor_snapped { cuts[0].min(first) } else { first };
+    if lead > 0 {
+        push(0, lead, "template_left_flank");
+    }
+    if lead < first {
+        push(lead, first, "template_hor_partial");
     }
     for w in top.windows(2) {
-        piece_starts.push(w[0]);
-        pieces.push(working[w[0]..w[1]].to_string());
         let src = if hor_snapped { "template_hor" } else { unit_source(w[1] - w[0], l) };
-        sources.push(src.to_string());
+        push(w[0], w[1], src);
     }
     let last = *top.last().unwrap();
-    if last < n {
-        piece_starts.push(last);
-        pieces.push(working[last..].to_string());
-        sources.push("template_right_flank".to_string());
+    let tail = if hor_snapped { (*cuts.last().unwrap()).max(last) } else { last };
+    if last < tail {
+        push(last, tail, "template_hor_partial");
     }
+    if tail < n {
+        push(tail, n, "template_right_flank");
+    }
+    drop(push);
 
     let mut leaves = Vec::new();
     for w in cuts.windows(2) {
@@ -642,6 +702,40 @@ fn rotation_to_parent(cand: &str, parent: &PhaseTemplate) -> Option<usize> {
     } else {
         Some(best)
     }
+}
+
+/// Split every `template_gap` leaf at the array's own leaf boundaries that lie
+/// inside it (at least L/4 from its ends, so no sliver is made). The pieces are
+/// labelled `own_in_gap`: where the template shares too few 11-mers to place
+/// cuts (a diverged variant, a heterogeneous HOR), the own decomposition keeps
+/// the monomer resolution, without a shared phase. A gap with no own cut
+/// inside stays one `template_gap` leaf. `own_cuts` must be sorted.
+pub fn fill_gaps_with_own_cuts(leaves: Vec<PhasedLeaf>, own_cuts: &[usize], l: usize, working: &str) -> Vec<PhasedLeaf> {
+    let margin = (l / 4).max(1);
+    let mut out = Vec::with_capacity(leaves.len());
+    for leaf in leaves {
+        if leaf.source != "template_gap" {
+            out.push(leaf);
+            continue;
+        }
+        let s = leaf.start;
+        let e = s + leaf.seq.len();
+        let lo = own_cuts.partition_point(|&c| c < s + margin);
+        let hi = own_cuts.partition_point(|&c| c + margin <= e);
+        if lo >= hi {
+            out.push(leaf);
+            continue;
+        }
+        let mut a = s;
+        for &c in own_cuts[lo..hi].iter().chain(std::iter::once(&e)) {
+            if c <= a {
+                continue;
+            }
+            out.push(PhasedLeaf { parent: leaf.parent, start: a, seq: working[a..c].to_string(), source: "own_in_gap".to_string() });
+            a = c;
+        }
+    }
+    out
 }
 
 /// One candidate unit per array for automatic template building.
@@ -885,11 +979,74 @@ mod tests {
         // The first leaf starts the first HOR piece; the left flank holds only
         // a partial monomer.
         assert_eq!((lay.leaves[0].parent, lay.leaves[0].start), (1, first_cut));
-        // The right flank is a partial HOR of whole monomers: its leaves are kept.
+        // The partial HOR at the right end is whole monomers (the array ends at
+        // a cut): it is a template_hor_partial monomer piece with 3 leaves, and
+        // no leaf has a flank parent.
         let last = lay.pieces.len() - 1;
-        assert_eq!(lay.sources[last], "template_right_flank");
+        assert_eq!(lay.sources[last], "template_hor_partial");
         assert_eq!(lay.leaves.iter().filter(|l| l.parent == last).count(), 3);
+        assert!(lay.leaves.iter().all(|l| !lay.sources[l.parent].contains("flank")));
         assert_eq!(lay.leaves.len(), (array.len() - first_cut) / 178);
+    }
+
+    #[test]
+    fn layout_hor_partial_units_split_from_partial_monomers() {
+        // Partial HOR at both ends, each with a partial monomer at the array end.
+        let mono = random_seq(178, 33);
+        let hor = mono.repeat(3);
+        let array = format!("{}{}{}{}", &mono[50..], mono.repeat(2), hor.repeat(3), &mono[..70]);
+        let first_cut = 128;
+        let hor_start = first_cut + 2 * 178;
+        let mut own = vec![array[..hor_start + 5].to_string()];
+        let mut pos = hor_start + 5;
+        while pos + 534 <= array.len() {
+            own.push(array[pos..pos + 534].to_string());
+            pos += 534;
+        }
+        own.push(array[pos..].to_string());
+        let t = PhaseTemplate::new("t", &mono, "").unwrap();
+        let lay = layout_from_template(&array, &own, 534, &t);
+        assert!(lay.hor_snapped);
+        assert_eq!(lay.pieces.concat(), array);
+        assert_eq!(lay.sources.first().unwrap(), "template_left_flank");
+        assert_eq!(lay.pieces[0].len(), first_cut);
+        assert_eq!(lay.sources[1], "template_hor_partial");
+        assert_eq!(lay.sources.last().unwrap(), "template_right_flank");
+        assert_eq!(lay.pieces.last().unwrap().len(), 70);
+        assert!(lay.leaves.iter().all(|l| !lay.sources[l.parent].contains("flank")), "{:?}", lay.sources);
+        // Every leaf is a whole monomer and every whole monomer is a leaf.
+        assert_eq!(lay.leaves.len(), (array.len() - first_cut - 70) / 178);
+    }
+
+    #[test]
+    fn gap_leaves_take_own_cuts_inside_them() {
+        let l = 113;
+        let leaf = |start: usize, len: usize, source: &str| PhasedLeaf {
+            parent: 1,
+            start,
+            seq: "A".repeat(len),
+            source: source.to_string(),
+        };
+        let leaves = vec![leaf(0, 113, "template"), leaf(113, 600, "template_gap"), leaf(713, 113, "template")];
+        // Own cuts: one too close to the gap start (dropped), three inside.
+        let own = vec![120, 226, 339, 452, 700, 713];
+        let seq = "A".repeat(826);
+        let out = fill_gaps_with_own_cuts(leaves, &own, l, &seq);
+        let got: Vec<(usize, usize, &str)> = out.iter().map(|x| (x.start, x.seq.len(), x.source.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, 113, "template"),
+                (113, 113, "own_in_gap"),
+                (226, 113, "own_in_gap"),
+                (339, 113, "own_in_gap"),
+                (452, 261, "own_in_gap"),
+                (713, 113, "template"),
+            ]
+        );
+        // A gap with no own cut inside stays one template_gap leaf.
+        let out = fill_gaps_with_own_cuts(vec![leaf(0, 400, "template_gap")], &[], l, &"A".repeat(400));
+        assert_eq!(out[0].source, "template_gap");
     }
 
     #[test]

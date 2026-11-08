@@ -40,6 +40,9 @@ pub struct Decomposition {
     pub autocorr_value: Option<f64>,
     /// Source label per monomer: "anchor", "split_2x", "anchor_graph", "fs_tree", etc.
     pub monomer_sources: Vec<String>,
+    /// Route taken at the top level by the autocorr pipeline's regime router
+    /// (None for the classic method). Read by the phase-sync router.
+    pub regime: Option<crate::constellation::LevelRegime>,
 }
 
 /// Count frequencies of items
@@ -607,6 +610,7 @@ pub fn decompose_array(
             autocorr_period: None,
             autocorr_value: None,
             monomer_sources: Vec::new(),
+            regime: None,
         };
     }
 
@@ -655,6 +659,7 @@ pub fn decompose_array(
         autocorr_period: None,
         autocorr_value: None,
         monomer_sources: Vec::new(),
+        regime: None,
     }
 }
 
@@ -725,6 +730,7 @@ pub fn decompose_array_with_cuts(
             autocorr_period: None,
             autocorr_value: None,
             monomer_sources: Vec::new(),
+            regime: None,
         };
     }
 
@@ -766,6 +772,7 @@ pub fn decompose_array_with_cuts(
         autocorr_period: None,
         autocorr_value: None,
         monomer_sources: Vec::new(),
+        regime: None,
     }
 }
 
@@ -901,6 +908,7 @@ pub fn decompose_array_autocorr(
                 autocorr_period: None,
                 autocorr_value: None,
                 monomer_sources: vec!["no_period".to_string()],
+                regime: Some(crate::constellation::LevelRegime::TerminalLeaf),
             };
         }
     };
@@ -921,6 +929,8 @@ pub fn decompose_array_autocorr(
         None
     };
 
+    use crate::constellation::LevelRegime;
+    let mut regime = LevelRegime::HomogeneousSingleAnchor;
     let anchor_result = if strict_single.is_some() || period < 50 || (autocorr_value >= 0.38 && period < 800) {
         anchor_by_period::find_anchor_by_period_with_fallback(seq, period)
     } else if period >= 800 {
@@ -933,6 +943,7 @@ pub fn decompose_array_autocorr(
         } else if let Some((long_kmer, long_pos, long_score)) =
             constellation::find_long_hor_anchor(seq, period)
         {
+            regime = LevelRegime::HomogeneousLongHorAnchor;
             Some(anchor_by_period::AnchorResult {
                 kmer: long_kmer.clone(),
                 k: long_kmer.len(),
@@ -949,6 +960,7 @@ pub fn decompose_array_autocorr(
         if let Some(constel) = constellation::PhasedConstellation::build(&[seq], period, false) {
             let (passed, cov, frac_1x) = constel.verify_cuts_on_ensemble(&[seq]);
             if passed {
+                regime = LevelRegime::HeterogeneousConstellation;
                 let cuts = constel.cut_sequence_dp(seq, false);
                 Some(anchor_by_period::AnchorResult {
                     kmer: constel.seed_kmer.clone(),
@@ -1005,6 +1017,7 @@ pub fn decompose_array_autocorr(
                 autocorr_period: Some(period),
                 autocorr_value: Some(autocorr_value),
                 monomer_sources: sources,
+                regime: Some(crate::constellation::LevelRegime::TerminalLeaf),
             };
         }
     };
@@ -1072,6 +1085,7 @@ pub fn decompose_array_autocorr(
         autocorr_period: Some(period),
         autocorr_value: Some(autocorr_value),
         monomer_sources,
+        regime: Some(regime),
     }
 }
 

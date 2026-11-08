@@ -288,11 +288,13 @@ fn cli_default_on_short_period_input_runs_and_flags_every_array() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{}", stderr);
     assert!(stderr.contains("phase sync built no family"), "{}", stderr);
-    assert!(stderr.contains("2 of 2 arrays matched no template"), "{}", stderr);
+    assert!(stderr.contains("Phase experts: 2 short_period"), "{}", stderr);
     let summary = read_tsv(&prefix.with_extension("summary.tsv"));
     assert_eq!(summary.len(), 2);
     for row in &summary {
-        assert_eq!(row["phase_source"], "no_template_match", "{:?}", row);
+        // Short-period repeats are routed to their own anchor, not phased.
+        assert_eq!(row["phase_source"], "short_period", "{:?}", row);
+        assert_eq!(row["phase_expert"], "short_period", "{:?}", row);
         assert_eq!(row["hor_period"], "6", "{:?}", row);
     }
     assert_eq!(fs::read_to_string(prefix.with_extension("templates.fasta")).unwrap(), "");
@@ -344,3 +346,4 @@ fn cli_template_must_match_the_arrays_own_monomer_period() {
         assert_eq!(row["family_id"], "-", "{:?}", row);
     }
 }
+

@@ -91,7 +91,7 @@ All output is **deterministically sorted by chromosome and genomic position** (c
 | `.decomposed.fasta` | Monomers with orientation info in headers |
 | `.hors.tsv` | HOR-level decomposition (18 columns; includes level + parent_idx for intermediate HOR rows) |
 | `.monomers.tsv` | Base-level monomers from recursive decomposition (18 columns; includes parent_level) |
-| `.summary.tsv` | One-row-per-array summary with HOR and monomer statistics (28 columns) |
+| `.summary.tsv` | One-row-per-array summary with HOR and monomer statistics (30 columns) |
 | `.templates.fasta` | Family templates built in the first pass (default mode; not written with `--templates` or `--no-phase-sync`) |
 | `.lengths` | Fragment lengths for each array |
 
@@ -130,8 +130,10 @@ One row per array combining HOR-level and monomer-level statistics. Useful for o
 | `status` | `ok`, or `no_period` when no period was found (the whole array is one piece) |
 | **Family phase** | (see [Family phase across arrays](#family-phase-across-arrays-reads)) |
 | `family_id` | Template the array was cut at; `-` with `--no-phase-sync` or when no template matched |
-| `phase_source` | `own_anchor` (`--no-phase-sync`), `template`, `template_hor` (HOR units snapped to the template), `template_no_cut`, `no_template_match` (no template matched: own anchor used), `no_template_of_period` (only templates of another length matched: own anchor used) |
-| `template_score` | Fraction of the array's 11-mers found in its best template; `-` with `--no-phase-sync` |
+| `phase_source` | `own_anchor` (`--no-phase-sync`), `template`, `template_hor` (HOR units snapped to the template), `template_no_cut`, `no_template_match` (no template matched: own anchor used), `no_template_of_period` (only templates of another length matched: own anchor used), `short_period` (leaf period below `--phase-min-period`: own anchor used) |
+| `template_score` | Fraction of the array's 11-mers found in its best template (k-mer expert) or alignment identity of its consensus to the template (MSA expert); `-` with `--no-phase-sync` |
+| `phase_expert` | Router decision: `kmer`, `msa`, `kmer_to_msa`, `short_period`, `no_period`; `-` with `--no-phase-sync` |
+| `homogeneity` | Fraction of the array's 11-mers found in its own medoid monomer (router input); `-` when not computed |
 
 ### HORs TSV Columns (`.hors.tsv`)
 
@@ -297,10 +299,10 @@ afterwards does not help: rotation commutes with cutting only when neighbours ar
 chimeras of two neighbours.
 
 A **template** fixes the phase for a family: one monomer sequence whose position 0 is the cut point. Since v1.10.0
-this is the default.
+this is the default; since v1.11.0 a **router** sends each array to the expert that suits it.
 
 ```bash
-# Default: build templates from the input itself (first pass), then cut with them
+# Default: build templates from the input itself (first pass), route, cut
 arraysplitter -i reads.fa -o out                   # writes out.templates.fasta
 
 # Templates you already have (plain A/C/G/T, one monomer per record)
@@ -310,7 +312,24 @@ arraysplitter -i reads.fa -o out --templates cen178.fa
 arraysplitter -i reads.fa -o out --no-phase-sync
 ```
 
-For each array:
+### Router and experts
+
+| Array (router decision, `phase_expert`) | Expert |
+|---|---|
+| no period of its own (`no_period`) | none: one piece, as before |
+| own leaf period < `--phase-min-period` (50 bp; telomeric, microsatellites) (`short_period`) | own anchor, no family |
+| long and homogeneous (`kmer`) | k-mer expert: 11-mer votes on one template monomer |
+| long and heterogeneous (`msa`) | MSA expert: every monomer aligned, with gaps, to a family consensus |
+
+*Homogeneity* (`homogeneity` column) is the fraction of the array's 11-mers found in its own medoid monomer. An array
+is heterogeneous when it is below `--router-homogeneity` (0.15) or when the v1.9 router cut it with the
+constellation. Calibration: the 113-bp cat HOR fields have median 0.04 (75% below 0.10); zebra finch arrays and
+*A. thaliana* CEN178 reads have median 0.61 (1.3% and 3.5% below 0.15). A homogeneous array that matches no
+template by 11-mers is handed to the MSA expert (`kmer_to_msa`). `--phase-model kmer|msa` forces one expert for
+every long array.
+
+### k-mer expert (homogeneous arrays)
+
 1. The family and strand are chosen by shared 11-mers (`--template-min-score`, default 0.05), among templates
    within 0.8–1.25× of the array's own leaf period (the median leaf length of its own decomposition). A 532-bp
    trimer template shares more 11-mers with HOR reads than the 178-bp monomer template, but cutting 178-bp monomers
@@ -321,41 +340,69 @@ For each array:
    strongest first; a peak next to an accepted cut (within 1.5 template lengths) must be one template length from
    it (±15%), and a peak with no accepted cut that close starts a new stretch. The lattice phase is local, so an
    insertion or deletion in one monomer does not lose the cuts on the far side of it.
+
+### MSA expert (heterogeneous arrays)
+
+Monomers of a heterogeneous HOR can differ by up to ~45%, with indels, so exact 11-mers place few cuts.
+1. The array's unit is the star-MSA consensus of its own leaves (aligned with gaps to their medoid, column majority,
+   one more round against the consensus). It is closer to every variant than the variants are to each other.
+2. The family is the template of compatible length whose circular alignment to that consensus (both strands) has
+   the highest identity, at least 0.62. Random 113-bp units reach 0.566; copies diverged 45% (substitutions and
+   indels) 0.584 at the 1st percentile.
+3. Each own leaf is aligned to the circular consensus (fitting alignment, unit costs); at identity ≥ 0.60 its cut
+   is the position aligned to consensus position 0. Every monomer gives one cut however far it is from the consensus.
+
+### Both experts
+
 3. The pieces before the first cut and after the last cut are flanks (`template_left_flank` /
    `template_right_flank`). When the array's own period is a HOR (≥ 1.5 template lengths), its HOR boundaries are
-   moved to the nearest cut, so HOR units also start at template position 0 (`phase_source = template_hor`).
-   Which monomer opens the HOR is the same in every read of a locus: with m = HOR period / template length, the
-   residue (mod m) of monomers that are on average most similar to the template marks the HOR start, and every HOR
-   boundary moves to the nearest monomer of that residue.
-4. Leaves (`.monomers.tsv`) are the template units themselves: every leaf runs from one position 0 to the next,
-   including whole monomers inside the flank pieces. A unit ≥ 1.5 template lengths (one cut had too few votes) is
-   kept whole and labelled `template_gap`.
+   moved to the nearest cut (within 1.5 monomers), so HOR units also start at template position 0
+   (`phase_source = template_hor`). Which monomer opens the HOR is the same in every read of a locus: with
+   m = HOR period / template length, the residue (mod m) of monomers that are on average most similar to the
+   template marks the HOR start, and every HOR boundary moves to the nearest monomer of that residue. Whole monomers
+   between an array end and the first (last) HOR boundary form a `template_hor_partial` piece, so leaves never have
+   a flank parent and children tile their parent.
+4. Leaves (`.monomers.tsv`) are the template units: every leaf runs from one position 0 to the next. A unit
+   ≥ 1.5 template lengths (a cut could not be placed) is split at the array's own leaf boundaries inside it
+   (`own_in_gap`: monomer resolution kept, without a shared phase) or, with none, kept whole as `template_gap`.
+   `mono_period` is the median leaf length (not the template length).
 
 Things to know:
 - The template defines the leaf unit, so template-cut arrays have no recursive `sub_hor` rows.
 - `cut_sequence` is the template's first 11 bp for every array of the family; `.decomposed.fasta` headers gain
-  `family=` and `phase=`.
+  `family=`, `phase=` and `expert=`.
 - Arrays that match no template are cut at their own anchor and marked `no_template_match`; the run log reports
-  how many.
-- What stays uncut: a stretch with no 11-mer shared with the template (a diverged variant) becomes one
-  `template_gap` unit, as does the stretch after a deletion of more than half a monomer (a cut closer than half a
-  template length to another is never kept) or a run of monomers more than 15% longer or shorter than the template.
-  On the zebra finch panel `template_gap` units hold 6.4% of phased bp, 96% of it in stretches sharing < 5% of
-  11-mers with the template; on *A. thaliana* reads 1.4%.
-- Templates must be at least 22 bp, so short-period repeats (telomeric TTAGGG, microsatellites) get no family in
-  the default mode and stay on their own anchor (`no_template_match`). On the zebra finch panel this was 99 of 429
-  arrays, 75 of them period 6; the other 330 were phased into 30 families.
-- The default first pass takes one medoid leaf per array, groups them by shared 11-mers (a candidate scoring < 0.25 to every
-  family founds a new one) and writes them to `<out>.templates.fasta`. A new family takes its strand and position 0
-  from its closest family (score ≥ 0.05), chosen among families of compatible length (0.8–1.25×) first, by the most
-  common offset of shared 11-mers. A 138-bp deletion variant therefore cannot shift the cut of full 178-bp
-  monomers. Position 0 of an automatic family is its seed array's own cut, so it is arbitrary but
-  shared. To compare runs or datasets, cut them all with the same `--templates` file; rerunning with the written
-  file reproduces the default output byte for byte. The first pass keeps each array's own decomposition, so the
-  second pass does not recompute it; on the zebra finch panel the default run takes 1.27× the `--no-phase-sync`
-  time (48.9 vs 38.5 s on 4 threads).
+  how many, and how many arrays each expert took (`Phase experts:`).
+- The first pass builds families from the homogeneous arrays' medoid monomers (11-mer grouping; a candidate scoring
+  < 0.25 to every family founds a new one), then adds the heterogeneous arrays' consensuses (alignment grouping: a
+  consensus joins a family at identity 0.75). Every new family takes its strand and position 0 from its closest
+  family of compatible length (0.8–1.25×) first, so related families share one coordinate system and a 138-bp
+  deletion variant cannot shift the cut of full 178-bp monomers. Position 0 of the first family is its seed array's
+  own cut, so it is arbitrary but shared. To compare runs or datasets, cut them all with the same `--templates`
+  file; rerunning with the written file reproduces the default output byte for byte.
+- The first pass keeps each array's own decomposition, so the second pass does not recompute it.
 - If no array yields a usable unit, the run continues with own anchors, every array is marked `no_template_match`
   and the log says so.
+
+### Validation
+
+Domestic cat 113-bp heterogeneous HOR fields (`scripts/benchmark/cat113/`, nhmmer monomer calls as reference,
+D = 32000; Table 5 columns at D = 5000 / 32000):
+
+| | v1.9.1 (= `--no-phase-sync`) | v1.11.0 default |
+|---|---|---|
+| fields with a 108–116-bp unit, pat / mat | 29, 30 / 38, 39 | 31, 31 / 40, 40 |
+| fields with a nested HOR (≥ 300 bp over 108–116 bp), pat / mat | 7, 10 / 5, 8 | 6, 9 / 5, 8 |
+| boundaries within 5 bp of nhmmer, one offset per field, pat / mat | 53.8% / 55.5% | 62.3% / 70.2% |
+| the same with **one offset for all fields** (shared phase), pat / mat | 26.6% / 21.0% | 55.2% / 66.0% |
+| distinct per-field phase offsets, pat / mat | 23 of 30 / 29 of 39 | 5 of 31 / 3 of 40 |
+| monomers not placed in the field | 22 / 67 | 0 / 0 |
+
+*A. thaliana*, 58,639 CEN178 reads (c0 = 81×): 75.8% of monomer occurrences fall in forms seen ≥ 41× (v1.9.1:
+62.7%; k-mer expert for every array: 76.6%; the 3.5% of reads below the homogeneity threshold go to the MSA expert,
+which is slightly worse on CEN178 reads); every CEN178 family at one phase (one 178-bp family at +1 bp against the
+179-bp template). Zebra finch panel: 310 arrays to the k-mer expert, 8 to the MSA expert, 111 short-period arrays
+on their own anchor; `--templates` with the written file reproduces the run; 1.5× the `--no-phase-sync` time.
 
 ## Methods
 
@@ -399,6 +446,9 @@ Options:
   --no-phase-sync          Own anchor per array, recursive sub_hor levels (v1.9.x behaviour)
   --phase-sync             Default; accepted for old command lines
   --template-min-score <F> Minimum 11-mer fraction to assign an array to a template [default: 0.05]
+  --phase-model <M>        router (default), kmer or msa (force one expert)
+  --phase-min-period <N>   Shorter leaf periods keep their own anchor [default: 50]
+  --router-homogeneity <F> Below this homogeneity an array goes to the MSA expert [default: 0.15]
   --stats                  Print detailed statistics
   --top-outliers <N>       Number of outliers to show [default: 10]
   -V, --version            Print version
@@ -406,6 +456,12 @@ Options:
 
 ## Releases
 
+- **v1.11.0** routes every array to an expert: short-period repeats keep their own anchor, homogeneous arrays are
+  phased by the k-mer expert, and heterogeneous HORs (e.g. the cat 113-bp fields, monomers up to ~45% apart) by a
+  new MSA expert that aligns every monomer, with gaps, to a star-MSA family consensus. On the cat benchmark the
+  fields now share one phase (boundaries within 5 bp of nhmmer with one offset for all fields: 55–66%, v1.9.1:
+  21–27%). Also: partial HOR pieces (`template_hor_partial`), gap units filled with own boundaries (`own_in_gap`),
+  `mono_period` as the median leaf length, new `.summary.tsv` columns `phase_expert` and `homogeneity`.
 - **v1.10.0** makes family phase the default. On 58,639 *A. thaliana* CEN178 reads every CEN178 family is cut at
   one phase, within 1 bp for 178- vs 179-bp variants (the four phases reported for the first draft are gone), and 76.6% of monomer occurrences fall in forms
   seen at least ½·c0 = 41 times (v1.9.1 own anchors: 62.7%). The default run takes 1.27× the `--no-phase-sync`

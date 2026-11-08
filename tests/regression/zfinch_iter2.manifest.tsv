@@ -5,10 +5,10 @@
 # The own-anchor outputs that this file locked before are now in
 # zfinch_own_anchor.manifest.tsv (run with --no-phase-sync).
 #
-# Default-mode outputs on this panel: 30 families (.templates.fasta), 315 of 429
-# arrays phased (258 template, 57 template_hor), 99 no_template_match (periods
-# < 22 bp, 75 of them period 6), 15 no_template_of_period. Phased arrays have
-# no sub_hor rows.
+# Default-mode outputs on this panel (phase router, v1.11.0): 27 families
+# (.templates.fasta); experts: 310 kmer, 4 kmer_to_msa, 4 msa, 111 short_period
+# (own anchor, leaf period < 50 bp); 317 arrays phased (257 template, 60
+# template_hor), 1 no_template_of_period. Phased arrays have no sub_hor rows.
 # Relocked again for the HOR-phase rule (HOR units open with the same monomer in
 # every read) and the period gate (templates must fit the array's own leaf
 # period).
@@ -27,9 +27,9 @@
 # diffs the binary's output against the rows below.
 #
 # Columns: extension<TAB>md5<TAB>size_bytes<TAB>line_count
-.decomposed.fasta	ec1c67896c9a90639ea9f274dc06b8b0	60484226	858
-.lengths	47741a9e98bec04ba88c36c391ff1331	1329175	858
-.summary.tsv	0dca043d48397755c437d2164812a4b7	1660598	430
-.hors.tsv	7d31e9d77214666555e135b333331079	104037361	426338
-.monomers.tsv	d3a45f0f2591f2236dfc951718350051	111876718	485477
-.templates.fasta	39591fa9a1ad3811f0845d2e7fd912f5	31973	60
+.decomposed.fasta	eba5093953272d7706528a27d2c87eb1	60489977	858
+.lengths	f19dd9cda898088d1cd1724d99cbf06d	1335678	858
+.summary.tsv	4f876b6e8f7e91bef1d1aa2b1092009c	1662104	430
+.hors.tsv	f361238ae479160326f26879bfd26068	104058717	426682
+.monomers.tsv	c7d4a4b38e847fef867bbbe1b380dcee	114914410	511351
+.templates.fasta	ae71151bc5abb5dc5a0c4093a89197f0	31431	54
