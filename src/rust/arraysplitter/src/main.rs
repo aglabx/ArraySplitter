@@ -26,7 +26,8 @@ use arraysplitter_rs::{
     periodic::{wrap_align_family, Segment},
     structure::{find_descent_structured, find_mixed, fit_array, Shape, MIXED_MAX_YIELD},
     phase_template::{
-        build_templates, fill_gaps_with_own_cuts, layout_from_cuts, layout_from_template, TemplateCandidate, TemplateMatch, TemplateSet,
+        build_templates, fill_gaps_with_own_cuts, layout_from_cuts, layout_from_template,
+        layout_from_template_two_strands, TemplateCandidate, TemplateMatch, TemplateSet,
         DEFAULT_FAMILY_SCORE, DEFAULT_MIN_TEMPLATE_SCORE,
     },
 };
@@ -224,6 +225,12 @@ struct Args {
     /// `find_period` everywhere; `refined` forces `find_period_refined`. autocorr only.
     #[arg(long, default_value = "mode-dependent")]
     period_finder: String,
+
+    /// Require recursive HOR sub-periods to also pass whole-array support
+    /// (`>= 25` compared positions and whole-array excess `>= excess_floor`),
+    /// preventing single-copy internal duplications from splitting the array.
+    #[arg(long)]
+    verify_nested_support: bool,
 
     /// Decomposition method: autocorr (new pipeline), classic (old), both (run both for comparison)
     #[arg(long, default_value = "autocorr")]
@@ -945,7 +952,19 @@ fn process_array(
         (Some(_), Some((p, m))) => {
             let template = &p.templates.templates[m.template_idx];
             let mut layout = match expert_model {
-                PhaseModel::Kmer | PhaseModel::Router => layout_from_template(&working_array, &decomposition, period, template),
+                PhaseModel::Kmer | PhaseModel::Router => {
+                    if p.structure {
+                        let lay = layout_from_template_two_strands(&working_array, &decomposition, period, template);
+                        let n_fwd = lay.leaves.iter().filter(|l| l.source == "template").count();
+                        let n_rev = lay.leaves.iter().filter(|l| l.source == "template_rc").count();
+                        if n_fwd >= 2 && n_rev >= 2 {
+                            structure_out = "inversion".to_string();
+                        }
+                        lay
+                    } else {
+                        layout_from_template(&working_array, &decomposition, period, template)
+                    }
+                }
                 PhaseModel::Msa if p.structure => {
                     // Structure model: both strands, the array's own consensus
                     // learned from its turns, spacer for non-monomer sequence.
@@ -986,7 +1005,7 @@ fn process_array(
                             turn_period = tl.get(tl.len() / 2).copied();
                             lay
                         }
-                        None => layout_from_template(&working_array, &decomposition, period, template),
+                        None => layout_from_template_two_strands(&working_array, &decomposition, period, template),
                     }
                 }
                 PhaseModel::Msa => {
@@ -2492,6 +2511,7 @@ fn main() {
                 eprintln!("error: {}", e);
                 std::process::exit(2);
             }),
+        verify_nested_support: args.verify_nested_support,
     };
 
     // Family templates: from a file, or built from the input in a first pass.

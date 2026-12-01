@@ -59,6 +59,10 @@ pub struct AutocorrParams {
     pub recursion_termination: f64,
     pub multiplet_factor: f64,
     pub period_finder: PeriodFinder,
+    /// Require candidate recursive sub-periods to also have whole-array
+    /// autocorrelation support (`>= 25` compared bases and whole-array excess
+    /// `>= excess_floor`). Off by default to preserve historical manifests.
+    pub verify_nested_support: bool,
 }
 
 impl Default for AutocorrParams {
@@ -68,6 +72,7 @@ impl Default for AutocorrParams {
             recursion_termination: 0.5,
             multiplet_factor: 1.5,
             period_finder: PeriodFinder::ModeDependent,
+            verify_nested_support: false,
         }
     }
 }
@@ -83,6 +88,7 @@ impl AutocorrParams {
             && self.recursion_termination == d.recursion_termination
             && self.multiplet_factor == d.multiplet_factor
             && self.period_finder == d.period_finder
+            && self.verify_nested_support == d.verify_nested_support
     }
 
     /// Render the `method` column label used in `summary.tsv`. Returns the
@@ -91,9 +97,18 @@ impl AutocorrParams {
     pub fn method_label(&self, base: &str) -> String {
         if self.is_default() {
             base.to_string()
-        } else {
+        } else if !self.verify_nested_support {
             format!(
                 "{}:excess={};recurse={};mult={};finder={}",
+                base,
+                self.excess_floor,
+                self.recursion_termination,
+                self.multiplet_factor,
+                self.period_finder.as_cli_str(),
+            )
+        } else {
+            format!(
+                "{}:excess={};recurse={};mult={};finder={};verify_nested=1",
                 base,
                 self.excess_floor,
                 self.recursion_termination,

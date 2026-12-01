@@ -22,6 +22,8 @@ csv.field_size_limit(1 << 30)
 def tiles(parent, kids, budget=200000):
     """True / False if the children, in some order, do / do not concatenate exactly to the parent; None if the
     backtracking search used up its step budget (reported as undecided, never as tiled)."""
+    if "".join(kids) == parent:
+        return True
     left = defaultdict(int)
     for s in kids:
         left[s] += 1

@@ -354,6 +354,19 @@ pub fn decompose_hors_to_base(
     let mut next_idx_per_level: Vec<usize> = Vec::new();
     let mut max_depth: usize = 0;
 
+    let whole_array_buf: Option<(Vec<u8>, f64)> = if params.verify_nested_support {
+        let total_len: usize = hor_monomers.iter().map(|(_, s)| s.len()).sum();
+        let mut buf = Vec::with_capacity(total_len);
+        for (_, s) in hor_monomers {
+            buf.extend_from_slice(s.as_bytes());
+        }
+        let rand_exp = random_expectation(&buf);
+        Some((buf, rand_exp))
+    } else {
+        None
+    };
+    let whole_ref = whole_array_buf.as_ref().map(|(b, r)| (b.as_slice(), *r));
+
     for &(hor_idx, ref hor_seq) in hor_monomers {
         // At level=1 the HOR is represented by an existing `monomer` row in
         // hors.tsv with idx=hor_idx, so leaves emitted here without further
@@ -364,6 +377,7 @@ pub fn decompose_hors_to_base(
             (1, hor_idx),
             min_submonomer_len,
             params,
+            whole_ref,
             1,
             &mut max_depth,
             &mut intermediate_hors,
@@ -573,12 +587,22 @@ fn compute_period_classes(base_monomers: &[BaseMonomer]) -> String {
 /// On every recursion entry where periodicity is detected and decomposition
 /// proceeds, an `IntermediateHor` is pushed (only at current_level >= 2 —
 /// the level=1 HOR is already in hors.tsv from the primary writer).
+fn has_whole_array_support(whole_array: Option<(&[u8], f64)>, period: usize, excess_floor: f64) -> bool {
+    match whole_array {
+        None => true,
+        Some((whole, rand_exp)) => {
+            whole.len() >= period + 25 && (autocorrelation(whole, period) - rand_exp) >= excess_floor
+        }
+    }
+}
+
 fn decompose_single_hor(
     hor_seq: &str,
     top_hor_idx: usize,
     parent_hor_row: (usize, usize),
     min_len: usize,
     params: &AutocorrParams,
+    whole_array: Option<(&[u8], f64)>,
     current_level: usize,
     max_depth: &mut usize,
     intermediate_hors: &mut Vec<IntermediateHor>,
@@ -638,8 +662,11 @@ fn decompose_single_hor(
 
     match period_result {
         Some((period, autocorr, _excess)) => {
-            if autocorr <= autocorr_threshold {
-                // Weak periodicity — hor_seq is a leaf at this call.
+            if autocorr <= autocorr_threshold
+                || !has_whole_array_support(whole_array, period, params.excess_floor)
+            {
+                // Weak periodicity (or unsupported across the whole array) —
+                // hor_seq is a leaf at this call.
                 return vec![make_leaf(
                     hor_seq.to_string(),
                     0,
@@ -706,13 +733,16 @@ fn decompose_single_hor(
                     };
 
                     if let Some((sub_period, sub_autocorr, sub_excess)) = sub_period_res {
-                        if sub_autocorr > autocorr_threshold {
+                        if sub_autocorr > autocorr_threshold
+                            && has_whole_array_support(whole_array, sub_period, params.excess_floor)
+                        {
                             let deeper = decompose_single_hor(
                                 sub_seq,
                                 top_hor_idx,
                                 this_hor_row,
                                 min_len,
                                 params,
+                                whole_array,
                                 current_level + 1,
                                 max_depth,
                                 intermediate_hors,
@@ -923,24 +953,29 @@ fn decompose_heterogeneous_leaves_with_constellation(
         }
         // A free-ended cut can start after 0; the piece before it is kept as a flank child so that the
         // children always tile the leaf (v1.9.0 dropped it).
-        let (bounds, leading_flank) = leaf_piece_bounds(&cuts);
+        let (bounds, leading_flank) = leaf_piece_bounds(&cuts, leaf.sequence.len());
+        if bounds.len() < 2 {
+            new_leaves.push(leaf);
+            continue;
+        }
 
         let sub_ac = autocorrelation(seq_bytes, sub_p);
-        let child_level = leaf.level + 1;
+        let child_level = leaf.level.max(leaf.deepest_hor_level) + 1;
         if child_level > *max_depth {
             *max_depth = child_level;
         }
 
-        let this_hor_row: (usize, usize) = if leaf.level == 1 {
+        let this_hor_row: (usize, usize) = if leaf.deepest_hor_level == 1 {
             (leaf.deepest_hor_level, leaf.deepest_hor_idx)
         } else {
-            while next_idx_per_level.len() <= leaf.level {
+            let sub_hor_level = leaf.deepest_hor_level + 1;
+            while next_idx_per_level.len() <= sub_hor_level {
                 next_idx_per_level.push(0);
             }
-            let idx = next_idx_per_level[leaf.level];
-            next_idx_per_level[leaf.level] += 1;
+            let idx = next_idx_per_level[sub_hor_level];
+            next_idx_per_level[sub_hor_level] += 1;
             intermediate_hors.push(IntermediateHor {
-                level: leaf.level,
+                level: sub_hor_level,
                 idx_within_level: idx,
                 parent_idx: leaf.deepest_hor_idx,
                 period: sub_p,
@@ -950,7 +985,7 @@ fn decompose_heterogeneous_leaves_with_constellation(
                 source: "constellation_anchor".to_string(),
                 sequence: leaf.sequence.clone(),
             });
-            (leaf.level, idx)
+            (sub_hor_level, idx)
         };
 
         for sub_idx in 0..bounds.len() {
@@ -992,14 +1027,17 @@ fn decompose_heterogeneous_leaves_with_constellation(
 }
 
 /// Piece start positions for a leaf cut at `cuts`: 0 is prepended when the first cut is after the leaf start,
-/// and the flag says that the first piece is that leading flank.
-fn leaf_piece_bounds(cuts: &[usize]) -> (Vec<usize>, bool) {
-    let leading = cuts.first().map_or(false, |&c| c > 0);
-    let mut bounds = Vec::with_capacity(cuts.len() + 1);
+/// cuts >= `seq_len` or duplicate cuts are discarded, and the flag says that the first piece is that leading flank.
+fn leaf_piece_bounds(cuts: &[usize], seq_len: usize) -> (Vec<usize>, bool) {
+    let mut clean: Vec<usize> = cuts.iter().copied().filter(|&c| c < seq_len).collect();
+    clean.sort_unstable();
+    clean.dedup();
+    let leading = clean.first().map_or(false, |&c| c > 0);
+    let mut bounds = Vec::with_capacity(clean.len() + 1);
     if leading {
         bounds.push(0);
     }
-    bounds.extend_from_slice(cuts);
+    bounds.extend_from_slice(&clean);
     (bounds, leading)
 }
 
@@ -1023,10 +1061,10 @@ mod tests {
 
     #[test]
     fn leaf_piece_bounds_keeps_the_leading_piece() {
-        let (b, lead) = super::leaf_piece_bounds(&[228, 341, 454]);
+        let (b, lead) = super::leaf_piece_bounds(&[228, 341, 454], 567);
         assert_eq!(b, vec![0, 228, 341, 454]);
         assert!(lead);
-        let (b, lead) = super::leaf_piece_bounds(&[0, 113, 226]);
+        let (b, lead) = super::leaf_piece_bounds(&[0, 113, 113, 226, 339], 339);
         assert_eq!(b, vec![0, 113, 226]);
         assert!(!lead);
     }
@@ -1290,5 +1328,111 @@ mod tests {
             let total_len: usize = result.base_monomers.iter().map(|m| m.sequence.len()).sum();
             assert_eq!(total_len, seq.len(), "Length not preserved for: {}", seq);
         }
+    }
+
+    #[test]
+    fn test_level2_constellation_tiling_exact() {
+        // Reproduces the HG002 3-level hierarchy where nucleotide recursion
+        // splits level 1 -> level 2 homogeneous sub-HORs, and the phased
+        // constellation then splits level 2 leaves into base monomers at
+        // level 3. Every parent node at level 1, 2, and 3 must be tiled
+        // byte-for-byte by its immediate children.
+        let mut seed = 1009u64;
+        let mut next_base = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            b"ACGT"[((seed >> 33) % 4) as usize]
+        };
+        let proto: Vec<u8> = (0..113).map(|_| next_base()).collect();
+        // 4 diverged 113-bp monomers (~38% apart, sharing conserved islands so
+        // nucleotide autocorr at 113 bp is <= 0.50 while constellation passes).
+        let variants: Vec<String> = (0..4)
+            .map(|v| {
+                proto
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &b)| {
+                        // Keep three 12-bp conserved islands; diverge the rest per variant.
+                        if (8..20).contains(&i) || (48..60).contains(&i) || (88..100).contains(&i) {
+                            b as char
+                        } else if (i + v * 3) % 2 == 0 {
+                            b"ACGT"[(v + i) % 4] as char
+                        } else {
+                            b as char
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let het_unit: String = variants.concat(); // 452 bp heterogeneous HOR
+        let level2_hor: String = het_unit.repeat(3); // 1356 bp homogeneous 3x repeat of 452 bp
+        let level1_hor: String = level2_hor.repeat(3); // 4068 bp homogeneous 3x repeat of 1356 bp
+        let top_units = vec![level1_hor.clone(), level1_hor.clone()];
+
+        let result = decompose_hors_to_base_seqs(&top_units, 50, &Default::default());
+
+        // Check exact check_tiling.py tree invariant across all levels.
+        let mut parents: std::collections::HashMap<(usize, usize), String> = Default::default();
+        for (idx, seq) in top_units.iter().enumerate() {
+            parents.insert((1, idx), seq.clone());
+        }
+        let mut children: std::collections::HashMap<(usize, usize), Vec<String>> = Default::default();
+        for ih in &result.intermediate_hors {
+            parents.insert((ih.level, ih.idx_within_level), ih.sequence.clone());
+            assert!(ih.level >= 2);
+            children.entry((ih.level - 1, ih.parent_idx)).or_default().push(ih.sequence.clone());
+        }
+        for mono in &result.base_monomers {
+            children
+                .entry((mono.deepest_hor_level, mono.deepest_hor_idx))
+                .or_default()
+                .push(mono.sequence.clone());
+        }
+        assert!(
+            result.intermediate_hors.iter().any(|ih| ih.source == "constellation_anchor" && ih.level >= 3)
+                || result.base_monomers.iter().all(|m| m.sequence.len() <= 130),
+            "expected constellation to resolve ~113-bp monomers"
+        );
+        for ((lev, idx), kids) in &children {
+            let parent_seq = parents
+                .get(&(*lev, *idx))
+                .unwrap_or_else(|| panic!("missing parent row ({}, {})", lev, idx));
+            let joined: String = kids.concat();
+            assert_eq!(
+                &joined, parent_seq,
+                "parent ({}, {}) length {} not tiled by children (sum {})",
+                lev, idx, parent_seq.len(), joined.len()
+            );
+        }
+    }
+
+    #[test]
+    fn test_verify_nested_support_blocks_single_copy_internal_duplication() {
+        let mut seed = 4242u64;
+        let mut rand_seq = |len: usize| -> String {
+            (0..len)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    b"ACGT"[((seed >> 33) % 4) as usize] as char
+                })
+                .collect()
+        };
+        let plain = rand_seq(191);
+        let dup_motif = rand_seq(28);
+        let single_dup = format!("{}{}", dup_motif.repeat(6), &plain[168..]); // 191 bp, period 28 in ONLY one copy
+        let mut units: Vec<String> = (0..29).map(|_| plain.clone()).collect();
+        units.push(single_dup);
+
+        let unverified = decompose_hors_to_base_seqs(&units, 20, &Default::default());
+        let verified = decompose_hors_to_base_seqs(
+            &units,
+            20,
+            &AutocorrParams { verify_nested_support: true, ..Default::default() },
+        );
+        assert!(unverified.base_monomers.len() > units.len());
+        assert_eq!(
+            verified.base_monomers.len(),
+            units.len(),
+            "single-copy internal tandem repeat must not split when whole-array support is required"
+        );
     }
 }

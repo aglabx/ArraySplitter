@@ -59,6 +59,16 @@ fn encode(b: u8) -> Option<u32> {
     }
 }
 
+#[inline]
+fn revcomp_kmer_u32(mut code: u32, k: usize) -> u32 {
+    let mut rc = 0u32;
+    for _ in 0..k {
+        rc = (rc << 2) | ((code & 3) ^ 3);
+        code >>= 2;
+    }
+    rc
+}
+
 /// Call `f(start, code)` for every k-mer of `seq` made only of A/C/G/T.
 fn for_each_kmer<F: FnMut(usize, u32)>(seq: &[u8], k: usize, mut f: F) {
     if seq.len() < k {
@@ -180,17 +190,17 @@ impl PhaseTemplate {
     /// complement found in it: (this strand, other strand). A block of the
     /// array inverted relative to the template shows up as other-strand hits.
     pub fn strand_hits(&self, seq: &[u8]) -> (usize, usize) {
-        let count = |s: &[u8]| {
-            let mut n = 0usize;
-            for_each_kmer(s, TEMPLATE_K, |_, code| {
-                if self.kmer_pos.contains_key(&code) {
-                    n += 1;
-                }
-            });
-            n
-        };
-        let rc = crate::sequence::get_revcomp(&String::from_utf8_lossy(seq));
-        (count(seq), count(rc.as_bytes()))
+        let (mut fwd, mut rev) = (0usize, 0usize);
+        for_each_kmer(seq, TEMPLATE_K, |_, code| {
+            if self.kmer_pos.contains_key(&code) {
+                fwd += 1;
+            }
+            let rc = revcomp_kmer_u32(code, TEMPLATE_K);
+            if self.kmer_pos.contains_key(&rc) {
+                rev += 1;
+            }
+        });
+        (fwd, rev)
     }
 
     /// Positions in `seq` (oriented to the template strand) that correspond to
@@ -223,80 +233,182 @@ impl PhaseTemplate {
                 }
             }
         });
+        select_lattice_peaks(&votes, l)
+    }
 
-        let mut smoothed = vec![0u32; n + 1];
-        for c in 0..=n {
-            let lo = c.saturating_sub(2);
-            let hi = (c + 2).min(n);
-            smoothed[c] = votes[lo..=hi].iter().sum();
+    /// Two-strand dihedral extension of [`Self::phase_cuts`]: places cuts at
+    /// template position 0 across both forward-strand and reverse-complement
+    /// monomers on one shared coordinate lattice.
+    ///
+    /// On a reverse-complement monomer `seq[a..a+L] == revcomp(template)`, a
+    /// template k-mer at offset `t` appears reverse-complemented at
+    /// `i = a + L - t - K`, so `t <= L/2` votes for the right cut `i + t + K`
+    /// (`= a + L`) and `t > L/2` votes for the left cut `i + t + K - L`
+    /// (`= a`). At any strand-switch junction both strands reinforce the same
+    /// boundary `a`. When no monomer-length window has dominant reverse-strand
+    /// support, this returns the exact single-strand [`Self::phase_cuts`]
+    /// result without perturbation from internal hairpins.
+    pub fn phase_cuts_two_strands(&self, seq: &[u8]) -> Vec<usize> {
+        let n = seq.len();
+        let l = self.len();
+        if n < TEMPLATE_K {
+            return Vec::new();
         }
+        let mut votes_fwd = vec![0u32; n + 1];
+        let mut votes_rev = vec![0u32; n + 1];
+        let mut hit_fwd_pref = vec![0u32; n + 1];
+        let mut hit_rev_pref = vec![0u32; n + 1];
 
-        let mut candidates: Vec<usize> = (0..=n)
-            .filter(|&c| votes[c] > 0 && smoothed[c] >= MIN_CUT_VOTES)
-            .collect();
-        candidates.sort_by(|&a, &b| {
-            smoothed[b]
-                .cmp(&smoothed[a])
-                .then(votes[b].cmp(&votes[a]))
-                .then(a.cmp(&b))
+        for_each_kmer(seq, TEMPLATE_K, |i, code| {
+            if let Some(&t) = self.kmer_pos.get(&code) {
+                hit_fwd_pref[i + 1] += 1;
+                let t = t as usize;
+                if t <= l / 2 {
+                    if i >= t {
+                        votes_fwd[i - t] += 1;
+                    }
+                } else {
+                    let c = i + (l - t);
+                    if c <= n {
+                        votes_fwd[c] += 1;
+                    }
+                }
+            }
+            let rc = revcomp_kmer_u32(code, TEMPLATE_K);
+            if let Some(&t) = self.kmer_pos.get(&rc) {
+                hit_rev_pref[i + 1] += 1;
+                let t = t as usize;
+                let end_proj = i + t + TEMPLATE_K;
+                if t <= l / 2 {
+                    if end_proj <= n {
+                        votes_rev[end_proj] += 1;
+                    }
+                } else if end_proj >= l {
+                    let c = end_proj - l;
+                    if c <= n {
+                        votes_rev[c] += 1;
+                    }
+                }
+            }
         });
 
-        // A peak is checked against its accepted neighbours only within 1.5
-        // template lengths: phase is local, because an indel shifts the
-        // lattice for the rest of the array. A peak with no accepted
-        // neighbour that close starts a new stretch if it is strong enough.
-        // Rejected peaks are revisited while new neighbours keep appearing.
-        let half = l / 2;
-        let reach = l * 3 / 2;
-        let tol = (l as f64 * LATTICE_TOLERANCE).round() as usize;
-        let start_votes = {
-            let mut maxima: Vec<u32> = candidates
-                .iter()
-                .filter(|&&c| {
-                    let left = if c > 0 { smoothed[c - 1] } else { 0 };
-                    let right = if c < n { smoothed[c + 1] } else { 0 };
-                    smoothed[c] >= left && smoothed[c] >= right
-                })
-                .map(|&c| smoothed[c])
-                .collect();
-            maxima.sort_unstable();
-            let median = maxima.get(maxima.len() / 2).copied().unwrap_or(0);
-            MIN_CUT_VOTES.max(median / 4)
-        };
-
-        let mut kept: BTreeSet<usize> = BTreeSet::new();
-        let mut pending = candidates;
-        loop {
-            let mut rejected = Vec::with_capacity(pending.len());
-            let mut changed = false;
-            for c in pending {
-                let lo = c.saturating_sub(reach);
-                let near: Vec<usize> = kept.range(lo..=c + reach).copied().collect();
-                if near.iter().any(|&k| (k as isize - c as isize).unsigned_abs() < half) {
-                    continue; // too close to an accepted cut: never a cut
-                }
-                let accept = if near.is_empty() {
-                    smoothed[c] >= start_votes
-                } else {
-                    near.iter().any(|&k| {
-                        let d = (k as isize - c as isize).unsigned_abs();
-                        (d as isize - l as isize).unsigned_abs() <= tol
-                    })
-                };
-                if accept {
-                    kept.insert(c);
-                    changed = true;
-                } else {
-                    rejected.push(c);
-                }
-            }
-            if !changed || rejected.is_empty() {
-                break;
-            }
-            pending = rejected;
+        for idx in 1..=n {
+            hit_fwd_pref[idx] += hit_fwd_pref[idx - 1];
+            hit_rev_pref[idx] += hit_rev_pref[idx - 1];
         }
-        kept.into_iter().collect()
+        let win = l.min(n);
+        let kmer_span = win.saturating_sub(TEMPLATE_K - 1);
+        let mut has_fwd_window = false;
+        let mut has_rev_window = false;
+        if kmer_span > 0 {
+            let step = (kmer_span / 4).max(1);
+            let mut s = 0usize;
+            loop {
+                let e = (s + kmer_span).min(n);
+                let fh = hit_fwd_pref[e] - hit_fwd_pref[s];
+                let rh = hit_rev_pref[e] - hit_rev_pref[s];
+                if fh > rh && fh >= MIN_CUT_VOTES {
+                    has_fwd_window = true;
+                }
+                if rh > fh && rh >= MIN_CUT_VOTES {
+                    has_rev_window = true;
+                }
+                if (has_fwd_window && has_rev_window) || e == n {
+                    break;
+                }
+                s += step;
+            }
+        }
+
+        if !has_rev_window {
+            return select_lattice_peaks(&votes_fwd, l);
+        }
+        if !has_fwd_window {
+            return select_lattice_peaks(&votes_rev, l);
+        }
+        let combined: Vec<u32> = votes_fwd
+            .iter()
+            .zip(&votes_rev)
+            .map(|(&f, &r)| f + r)
+            .collect();
+        select_lattice_peaks(&combined, l)
     }
+}
+
+fn select_lattice_peaks(votes: &[u32], l: usize) -> Vec<usize> {
+    let n = votes.len().saturating_sub(1);
+    let mut smoothed = vec![0u32; n + 1];
+    for c in 0..=n {
+        let lo = c.saturating_sub(2);
+        let hi = (c + 2).min(n);
+        smoothed[c] = votes[lo..=hi].iter().sum();
+    }
+
+    let mut candidates: Vec<usize> = (0..=n)
+        .filter(|&c| votes[c] > 0 && smoothed[c] >= MIN_CUT_VOTES)
+        .collect();
+    candidates.sort_by(|&a, &b| {
+        smoothed[b]
+            .cmp(&smoothed[a])
+            .then(votes[b].cmp(&votes[a]))
+            .then(a.cmp(&b))
+    });
+
+    // A peak is checked against its accepted neighbours only within 1.5
+    // template lengths: phase is local, because an indel shifts the
+    // lattice for the rest of the array. A peak with no accepted
+    // neighbour that close starts a new stretch if it is strong enough.
+    // Rejected peaks are revisited while new neighbours keep appearing.
+    let half = l / 2;
+    let reach = l * 3 / 2;
+    let tol = (l as f64 * LATTICE_TOLERANCE).round() as usize;
+    let start_votes = {
+        let mut maxima: Vec<u32> = candidates
+            .iter()
+            .filter(|&&c| {
+                let left = if c > 0 { smoothed[c - 1] } else { 0 };
+                let right = if c < n { smoothed[c + 1] } else { 0 };
+                smoothed[c] >= left && smoothed[c] >= right
+            })
+            .map(|&c| smoothed[c])
+            .collect();
+        maxima.sort_unstable();
+        let median = maxima.get(maxima.len() / 2).copied().unwrap_or(0);
+        MIN_CUT_VOTES.max(median / 4)
+    };
+
+    let mut kept: BTreeSet<usize> = BTreeSet::new();
+    let mut pending = candidates;
+    loop {
+        let mut rejected = Vec::with_capacity(pending.len());
+        let mut changed = false;
+        for c in pending {
+            let lo = c.saturating_sub(reach);
+            let near: Vec<usize> = kept.range(lo..=c + reach).copied().collect();
+            if near.iter().any(|&k| (k as isize - c as isize).unsigned_abs() < half) {
+                continue; // too close to an accepted cut: never a cut
+            }
+            let accept = if near.is_empty() {
+                smoothed[c] >= start_votes
+            } else {
+                near.iter().any(|&k| {
+                    let d = (k as isize - c as isize).unsigned_abs();
+                    (d as isize - l as isize).unsigned_abs() <= tol
+                })
+            };
+            if accept {
+                kept.insert(c);
+                changed = true;
+            } else {
+                rejected.push(c);
+            }
+        }
+        if !changed || rejected.is_empty() {
+            break;
+        }
+        pending = rejected;
+    }
+    kept.into_iter().collect()
 }
 
 /// Best family and strand for one array.
@@ -590,6 +702,18 @@ fn hor_phase<F: Fn(&[u8]) -> f64>(snapped: &[usize], cuts: &[usize], own_period:
     if out.is_empty() { snapped.to_vec() } else { out }
 }
 
+/// Fraction of the k-mers of `seq` found in `template` on either strand when
+/// reverse support reaches `MIN_CUT_VOTES`, or forward strand otherwise.
+fn template_similarity_two_strands(seq: &[u8], template: &PhaseTemplate) -> f64 {
+    if seq.len() < TEMPLATE_K {
+        return 0.0;
+    }
+    let n = seq.len() - TEMPLATE_K + 1;
+    let (fwd, rev) = template.strand_hits(seq);
+    let best = if rev > fwd && rev >= MIN_CUT_VOTES as usize { rev } else { fwd };
+    best as f64 / n as f64
+}
+
 /// Cut `working` (already on the template strand) at template position 0.
 ///
 /// `own_pieces` / `own_period` are the array's own decomposition. When the
@@ -608,6 +732,33 @@ pub fn layout_from_template(
 ) -> PhasedLayout {
     let cuts = template.phase_cuts(working.as_bytes());
     layout_from_cuts(working, own_pieces, own_period, template.len(), cuts, |s: &[u8]| template_similarity(s, template))
+}
+
+/// Two-strand dihedral extension of [`layout_from_template`]: places cuts
+/// across both forward and reverse-complement monomers via
+/// [`PhaseTemplate::phase_cuts_two_strands`] and tags reverse-strand monomer
+/// leaves as `template_rc`. Pure single-strand arrays produce the exact same
+/// output as [`layout_from_template`].
+pub fn layout_from_template_two_strands(
+    working: &str,
+    own_pieces: &[String],
+    own_period: usize,
+    template: &PhaseTemplate,
+) -> PhasedLayout {
+    let bytes = working.as_bytes();
+    let cuts = template.phase_cuts_two_strands(bytes);
+    let mut lay = layout_from_cuts(working, own_pieces, own_period, template.len(), cuts, |s: &[u8]| {
+        template_similarity_two_strands(s, template)
+    });
+    for leaf in lay.leaves.iter_mut() {
+        if leaf.source == "template" {
+            let (fwd, rev) = template.strand_hits(leaf.seq.as_bytes());
+            if rev > fwd && rev >= MIN_CUT_VOTES as usize {
+                leaf.source = "template_rc".to_string();
+            }
+        }
+    }
+    lay
 }
 
 /// [`layout_from_template`] for cuts found by any model (k-mer votes or
@@ -1189,5 +1340,69 @@ mod tests {
         assert!(a.templates[1].description.contains("phase_from=fam1"));
         assert_eq!(a.templates[2].seq, other);
         assert!(a.templates[2].description.contains("phase_from=-"));
+    }
+
+    #[test]
+    fn two_strand_phase_cuts_recover_micro_inversion_at_exact_position_zero() {
+        // 58 forward monomers + 2 inverted monomers (~3.3% off-strand, below
+        // the 5% whole-array kmer_inverted threshold) must all be cut at
+        // exact template position 0, with the two inverted units tagged
+        // `template_rc`.
+        let mono = random_seq(178, 91);
+        let mono_rc = get_revcomp(&mono);
+        let t = PhaseTemplate::new("cen", &mono, "").unwrap();
+        let mut array = String::with_capacity(60 * 178);
+        for k in 0..60 {
+            if k == 24 || k == 25 {
+                array.push_str(&mono_rc);
+            } else {
+                array.push_str(&mono);
+            }
+        }
+        let lay = layout_from_template_two_strands(&array, std::slice::from_ref(&array), 178, &t);
+        assert_eq!(lay.leaves.len(), 60, "all 60 monomers (58 fwd + 2 rev) must be cut");
+        for (k, leaf) in lay.leaves.iter().enumerate() {
+            assert_eq!(leaf.start, k * 178, "monomer {} drifted from exact phase 0", k);
+            assert_eq!(leaf.seq.len(), 178);
+            if k == 24 || k == 25 {
+                assert_eq!(leaf.source, "template_rc");
+                assert_eq!(leaf.seq, mono_rc);
+            } else {
+                assert_eq!(leaf.source, "template");
+                assert_eq!(leaf.seq, mono);
+            }
+        }
+    }
+
+    #[test]
+    fn two_strand_phase_cuts_obey_revcomp_reflection_and_preserve_single_strand() {
+        let mono = random_seq(171, 92);
+        let mono_rc = get_revcomp(&mono);
+        let t = PhaseTemplate::new("alpha", &mono, "").unwrap();
+
+        // Pure single-strand array: exact agreement with one-strand phase_cuts.
+        let fwd_only = format!("{}{}{}", &mono[70..], mono.repeat(12), &mono[..45]);
+        assert_eq!(
+            t.phase_cuts_two_strands(fwd_only.as_bytes()),
+            t.phase_cuts(fwd_only.as_bytes()),
+        );
+
+        // Mixed array with flanks and an inverted block: cuts on revcomp(seq)
+        // must be the exact mirror `n - c` of cuts on seq.
+        let mixed = format!(
+            "{}{}{}{}{}",
+            &mono[90..],
+            mono.repeat(5),
+            mono_rc.repeat(3),
+            mono.repeat(4),
+            &mono[..53],
+        );
+        let mixed_rc = get_revcomp(&mixed);
+        let n = mixed.len();
+        let cuts_fwd = t.phase_cuts_two_strands(mixed.as_bytes());
+        let cuts_rc = t.phase_cuts_two_strands(mixed_rc.as_bytes());
+        let reflected: Vec<usize> = cuts_rc.iter().rev().map(|&c| n - c).collect();
+        assert_eq!(cuts_fwd.len(), 13, "{:?}", cuts_fwd);
+        assert_eq!(cuts_fwd, reflected, "dihedral reflection symmetry violated");
     }
 }

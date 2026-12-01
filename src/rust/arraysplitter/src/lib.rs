@@ -132,6 +132,7 @@ pub use phase_template::{
     fill_gaps_with_own_cuts,
     layout_from_cuts,
     layout_from_template,
+    layout_from_template_two_strands,
     DEFAULT_FAMILY_SCORE,
     DEFAULT_MIN_TEMPLATE_SCORE,
     TEMPLATE_K,

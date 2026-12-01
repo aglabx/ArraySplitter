@@ -17,7 +17,7 @@
 //! Identical monomers are the special case of one type.
 
 use crate::periodic::{wrap_align_two_strands, Costs, Segment, WrapAlignment, DEFAULT_COSTS};
-use crate::phase_msa::{shortlist, shuffled, star_consensus, support_of, DESCENT_MIN_SUPPORT};
+use crate::phase_msa::{place, shortlist, shuffled, star_consensus, support_of, DESCENT_MIN_SUPPORT, MIN_ARRAY_IDENTITY};
 use crate::phase_template::{PhaseTemplate, TemplateSet};
 use crate::sequence::get_revcomp;
 
@@ -121,17 +121,43 @@ pub fn learn_types(seq: &[u8], a: &WrapAlignment, n_fwd: usize, hor_period: Opti
         .collect()
 }
 
+/// Circularly re-anchor a learned forward-strand consensus `c` to `template`
+/// position 0 when their circular alignment reaches [`MIN_ARRAY_IDENTITY`].
+/// Deep subfamilies below [`MIN_ARRAY_IDENTITY`] keep the phase inherited from
+/// their seed turns unchanged. Returns the rotation applied in `0..c.len()`.
+pub fn reanchor_to_template(c: &mut [u8], template: &[u8]) -> usize {
+    if c.is_empty() || template.is_empty() {
+        return 0;
+    }
+    if let Some(p) = place(c, template) {
+        if p.identity >= MIN_ARRAY_IDENTITY {
+            if let Some(cut) = p.cut {
+                let rot = cut % c.len();
+                if rot > 0 {
+                    c.rotate_left(rot);
+                    return rot;
+                }
+            }
+        }
+    }
+    0
+}
+
 /// Align `seq` to the given variants on both strands, then `rounds` times
 /// learn the array's own types from the turns and align to given + learned.
 /// A round is kept only if it lowers the cost.
 pub fn fit_self_trained(seq: &[u8], given: &[&[u8]], hor_period: Option<usize>, rounds: usize, costs: &Costs) -> Option<Fitted> {
     let given: Vec<Vec<u8>> = given.iter().map(|v| v.to_vec()).collect();
-    let l = given.first()?.len();
+    let anchor = given.first()?.as_slice();
+    let l = anchor.len();
     let mut best = Fitted { alignment: align(seq, &given, costs)?, variants: given.clone(), n_given: given.len(), rounds: 0 };
     for r in 1..=rounds {
-        let learned = learn_types(seq, &best.alignment, best.variants.len(), hor_period, l);
+        let mut learned = learn_types(seq, &best.alignment, best.variants.len(), hor_period, l);
         if learned.is_empty() {
             break;
+        }
+        for c in &mut learned {
+            reanchor_to_template(c, anchor);
         }
         let mut variants = given.clone();
         variants.extend(learned);
@@ -537,5 +563,19 @@ mod tests {
         let f = fit_self_trained(&s, &[&t], None, 3, &DEFAULT_COSTS).unwrap();
         assert_eq!((f.rounds, f.variants.len()), (0, 1));
         assert!(f.alignment.turns.is_empty(), "{} turns in random sequence", f.alignment.turns.len());
+    }
+
+    #[test]
+    fn reanchor_snaps_shifted_variant_consensus_back_to_template_zero() {
+        let mut rng = Rng(44);
+        let t = rng.seq(113);
+        // Diverge ~22% (identity ~0.78 >= MIN_ARRAY_IDENTITY) and shift by 19 bp,
+        // reproducing an indel-shifted initial turn consensus on alignable fields.
+        let v_true = rng.mutate(&t, 22);
+        let mut shifted = v_true.clone();
+        shifted.rotate_left(19);
+        let rot = reanchor_to_template(&mut shifted, &t);
+        assert_eq!(rot, 113 - 19, "expected rotation {} to restore position 0, got {}", 113 - 19, rot);
+        assert_eq!(shifted, v_true, "re-anchored consensus must start at template position 0");
     }
 }

@@ -447,3 +447,48 @@ fn cli_mixed_array_cuts_the_long_repeat_and_its_own_short_period() {
     let leaf_bp: usize = leaves.iter().map(len).sum();
     assert!(leaf_bp + 2 * 178 >= arr.len(), "leaves cover {} of {}", leaf_bp, arr.len());
 }
+
+#[test]
+fn cli_micro_inversion_below_five_percent_cuts_both_strands_at_phase_zero() {
+    let dir = workdir("cli_micro_inversion");
+    let mut rng = Rng(105);
+    let t: Vec<u8> = (0..178).map(|_| rng.base()).collect();
+    let ts = String::from_utf8(t.clone()).unwrap();
+    let trc = arraysplitter_rs::get_revcomp(&ts);
+
+    let mut arr = String::with_capacity(60 * 178);
+    for k in 0..60 {
+        if k == 20 || k == 21 {
+            let mut m = trc.clone().into_bytes();
+            rng.mutate(&mut m, 20);
+            arr.push_str(&String::from_utf8(m).unwrap());
+        } else {
+            let mut m = t.clone();
+            rng.mutate(&mut m, 20);
+            arr.push_str(&String::from_utf8(m).unwrap());
+        }
+    }
+    let fa = dir.join("micro.fa");
+    fs::write(&fa, format!(">fwd\n{}\n>rev\n{}\n", arr, arraysplitter_rs::get_revcomp(&arr))).unwrap();
+    let tmpl = dir.join("t.fa");
+    fs::write(&tmpl, format!(">cen\n{}\n", ts)).unwrap();
+
+    let prefix = dir.join("out");
+    let out = run(&["-i", fa.to_str().unwrap(), "-o", prefix.to_str().unwrap(), "-t", "2", "--templates", tmpl.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let summary = read_tsv(&prefix.with_extension("summary.tsv"));
+    assert_eq!(summary.len(), 2);
+    for row in &summary {
+        assert_eq!(row["phase_expert"], "kmer", "{:?}", row);
+        assert_eq!(row["structure"], "inversion", "{:?}", row);
+        assert_eq!(row["mono_n_monomers"], "60", "{:?}", row);
+    }
+    let leaves: Vec<HashMap<String, String>> = read_tsv(&prefix.with_extension("monomers.tsv"))
+        .into_iter()
+        .filter(|r| r["array_id"] == "fwd" && r["type"] == "base_monomer")
+        .collect();
+    assert_eq!(leaves.len(), 60);
+    assert_eq!(leaves.iter().filter(|r| r["source"] == "template").count(), 58);
+    assert_eq!(leaves.iter().filter(|r| r["source"] == "template_rc").count(), 2);
+}

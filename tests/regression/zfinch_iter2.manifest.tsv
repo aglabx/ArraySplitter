@@ -5,7 +5,14 @@
 # The own-anchor outputs that this file locked before are now in
 # zfinch_own_anchor.manifest.tsv (run with --no-phase-sync).
 #
-# Relocked for the structure model (v1.11.0 default; --no-structure gives the
+# Relocked for v1.12.0 (two-strand dihedral k-mer phase lattice + circular
+# re-anchoring of learned structure variants to template position 0): recovers
+# the 20-monomer micro-inversion inside chr5_mat_6762462_9540546 (20/14773 =
+# 0.14% off-strand, tagged template_rc and structure=inversion); templates are
+# byte-identical and rerunning with --templates reproduces all five files byte
+# for byte.
+#
+# Earlier lock for the structure model (v1.11.0 default; --no-structure gives the
 # previous rows): experts 305 kmer, 6 descent, 3 kmer_to_msa, 4 msa, 100
 # short_period, 9 short_to_long (191-bp satellite arrays whose own
 # decomposition found a spurious short period), 2 mixed; new summary column
@@ -36,9 +43,9 @@
 # diffs the binary's output against the rows below.
 #
 # Columns: extension<TAB>md5<TAB>size_bytes<TAB>line_count
-.decomposed.fasta	36d0eceb898a3aae51c8eddec1bbbf60	60487434	858
-.lengths	8d15b0d9ab75d5daa2b80f89e05b06e1	1323375	858
-.summary.tsv	a7a3e0b0a1a526d6661541ef2b5c62b4	1675519	430
-.hors.tsv	b7bdf9a22a0f3bf21cc81e412dc9309d	102888862	417351
-.monomers.tsv	7df26100ed11596607d95e26267c5116	114712155	511539
+.decomposed.fasta	aaa22e4ab38bc1bd117669b80bba930d	60487551	858
+.lengths	b3c2e9839437263f13f103b915143d03	1323783	858
+.summary.tsv	6b5e93539cc65d9df391a515edbb2020	1675498	430
+.hors.tsv	aa9b074484ff8210c5c5a40480d7de57	102904523	417448
+.monomers.tsv	c9126741dc8589cc4e3e7f7bf715dedf	114711014	511533
 .templates.fasta	ae71151bc5abb5dc5a0c4093a89197f0	31431	54

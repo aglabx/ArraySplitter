@@ -540,6 +540,7 @@ Options:
   --phase-min-period <N>   Shorter leaf periods keep their own anchor [default: 50]
   --router-homogeneity <F> Below this homogeneity an array goes to the MSA expert [default: 0.15]
   --no-structure           v1.11 experts: one strand, family template only, descent only to a whole multiple
+  --verify-nested-support  Require recursive sub-periods to pass whole-array autocorrelation support
   --stats                  Print detailed statistics
   --top-outliers <N>       Number of outliers to show [default: 10]
   -V, --version            Print version
@@ -547,6 +548,15 @@ Options:
 
 ## Releases
 
+- **v1.12.0** makes the k-mer phase lattice two-stranded (`phase_cuts_two_strands`, `layout_from_template_two_strands`):
+  forward and reverse-complement monomers share one dihedral boundary lattice at template position 0 (`template_rc`,
+  `structure = inversion`), recovering micro-inversions below the 5% whole-array threshold without phase drift.
+  In the self-trained periodic structure model, learned monomer consensuses with circular identity ≥ 0.62 to the
+  family template are circularly re-anchored to template position 0 before the next Viterbi round, preventing
+  indel-induced phase drift on alignable fields while keeping deep-subfamily bootstrap (`< 0.62`) intact.
+  Fixes parent-level indexing when the constellation decomposes level-2+ recursive leaves (`deepest_hor_level + 1`
+  instead of `leaf.level`, resolving the 19 non-tiling HG002 units) and adds `--verify-nested-support` to require
+  whole-array autocorrelation support inside recursive descent.
 - **v1.11.0** routes every array to an expert: short-period repeats keep their own anchor, homogeneous arrays are
   phased by the k-mer expert, and heterogeneous HORs (e.g. the cat 113-bp fields, monomers up to ~45% apart) by a
   new MSA expert: wrap-around alignment of the whole array to a star-MSA family consensus, with a spacer state
