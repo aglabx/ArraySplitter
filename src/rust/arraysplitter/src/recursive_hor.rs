@@ -387,18 +387,18 @@ pub fn decompose_hors_to_base(
     let mut next_idx_per_level: Vec<usize> = Vec::new();
     let mut max_depth: usize = 0;
 
-    let whole_array_buf: Option<(Vec<u8>, f64)> = if params.verify_nested_support {
-        let total_len: usize = hor_monomers.iter().map(|(_, s)| s.len()).sum();
-        let mut buf = Vec::with_capacity(total_len);
-        for (_, s) in hor_monomers {
-            buf.extend_from_slice(s.as_bytes());
-        }
-        let rand_exp = random_expectation(&buf);
-        Some((buf, rand_exp))
-    } else {
-        None
-    };
-    let whole_ref = whole_array_buf.as_ref().map(|(b, r)| (b.as_slice(), *r));
+    let mut whole_support_cache: Option<(Vec<u8>, f64, rustc_hash::FxHashMap<usize, bool>)> =
+        if params.verify_nested_support {
+            let total_len: usize = hor_monomers.iter().map(|(_, s)| s.len()).sum();
+            let mut buf = Vec::with_capacity(total_len);
+            for (_, s) in hor_monomers {
+                buf.extend_from_slice(s.as_bytes());
+            }
+            let rand_exp = random_expectation(&buf);
+            Some((buf, rand_exp, rustc_hash::FxHashMap::default()))
+        } else {
+            None
+        };
 
     for &(hor_idx, ref hor_seq) in hor_monomers {
         // At level=1 the HOR is represented by an existing `monomer` row in
@@ -410,7 +410,7 @@ pub fn decompose_hors_to_base(
             (1, hor_idx),
             min_submonomer_len,
             params,
-            whole_ref,
+            &mut whole_support_cache,
             1,
             &mut max_depth,
             &mut intermediate_hors,
@@ -649,11 +649,21 @@ fn compute_period_classes(base_monomers: &[BaseMonomer]) -> String {
 /// On every recursion entry where periodicity is detected and decomposition
 /// proceeds, an `IntermediateHor` is pushed (only at current_level >= 2 —
 /// the level=1 HOR is already in hors.tsv from the primary writer).
-fn has_whole_array_support(whole_array: Option<(&[u8], f64)>, period: usize, excess_floor: f64) -> bool {
-    match whole_array {
+fn has_whole_array_support(
+    whole_cache: &mut Option<(Vec<u8>, f64, rustc_hash::FxHashMap<usize, bool>)>,
+    period: usize,
+    excess_floor: f64,
+) -> bool {
+    match whole_cache {
         None => true,
-        Some((whole, rand_exp)) => {
-            whole.len() >= period + 25 && (autocorrelation(whole, period) - rand_exp) >= excess_floor
+        Some((whole, rand_exp, memo)) => {
+            if let Some(&cached) = memo.get(&period) {
+                return cached;
+            }
+            let ok = whole.len() >= period + 25
+                && (autocorrelation(whole, period) - *rand_exp) >= excess_floor;
+            memo.insert(period, ok);
+            ok
         }
     }
 }
@@ -664,7 +674,7 @@ fn decompose_single_hor(
     parent_hor_row: (usize, usize),
     min_len: usize,
     params: &AutocorrParams,
-    whole_array: Option<(&[u8], f64)>,
+    whole_array: &mut Option<(Vec<u8>, f64, rustc_hash::FxHashMap<usize, bool>)>,
     current_level: usize,
     max_depth: &mut usize,
     intermediate_hors: &mut Vec<IntermediateHor>,

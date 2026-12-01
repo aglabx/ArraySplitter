@@ -454,7 +454,7 @@ def make_paper_figure(monomers, pat_summary, mat_summary):
     ax_d.set_ylim(0, n_fields * 1.28)
     ax_d.set_ylabel(f"Fields (of {n_fields})", fontsize=9.8)
     ax_d.set_title(
-        f"D. All {n_fields} 113-bp fields (pat1.0 + mat1.0, D = 32,000), as in Table 5",
+        f"D. All {n_fields} 113-bp fields (pat1.0 + mat1.0, D = 32,000)",
         fontsize=10.0,
         fontweight="bold",
     )
