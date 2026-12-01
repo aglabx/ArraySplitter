@@ -97,28 +97,115 @@ pub fn fit(query: &[u8], text: &[u8]) -> Option<Fit> {
     Some(Fit { cost, start, end, boundary })
 }
 
-/// Cost of the fitting alignment of [`fit`] without the traceback (two DP
-/// rows): for ranking many candidates before one full [`fit`].
+/// Three-slope (`d0 in {-1, 0, +1}`) bit-parallel Myers wavefront step over `w`
+/// query positions (`1 <= w <= 64`). Chaining words via `d_w in {-1, 0, +1}`
+/// handles arbitrary pattern lengths without heap allocation up to 256 bp.
+#[inline]
+pub(crate) const fn myers_three_slope_step(vp: u64, vn: u64, pm: u64, d0: i32, w: u32) -> (u64, u64, i32) {
+    let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+    let vp = vp & mask;
+    let vn = vn & mask;
+    let pm = pm & mask;
+    let d0_neg = if d0 < 0 { 1u64 } else { 0u64 };
+    let d0_pos = if d0 > 0 { 1u64 } else { 0u64 };
+
+    let x = pm | vn | d0_neg;
+    let diag0 = (((x & vp).wrapping_add(vp)) ^ vp) | x;
+    let hp = (vn | !(diag0 | vp)) & mask;
+    let hn = (diag0 & vp) & mask;
+
+    let hp_shift = ((hp << 1) | d0_pos) & mask;
+    let hn_shift = ((hn << 1) | d0_neg) & mask;
+
+    let vp_next = (hn_shift | !(diag0 | hp_shift)) & mask;
+    let vn_next = (diag0 & hp_shift) & mask;
+    let d_w = (((hp >> (w - 1)) & 1) as i32) - (((hn >> (w - 1)) & 1) as i32);
+    (vp_next, vn_next, d_w)
+}
+
+#[inline]
+fn acgt_slot(b: u8) -> usize {
+    match b {
+        b'A' => 0,
+        b'C' => 1,
+        b'G' => 2,
+        b'T' => 3,
+        _ => 4,
+    }
+}
+
+/// Cost of the fitting alignment of [`fit`] without the traceback, computed via
+/// 64-bit three-slope bit-parallel Myers wavefronts (`O(n * ceil(m / 64))`).
 pub fn fit_cost(query: &[u8], text: &[u8]) -> Option<u32> {
     let m = query.len();
     let n = text.len();
     if m == 0 || n == 0 || m > MAX_ALIGN_LEN {
         return None;
     }
-    let mut prev: Vec<u32> = vec![0; n + 1];
-    let mut cur: Vec<u32> = vec![0; n + 1];
-    for i in 1..=m {
-        cur[0] = i as u32;
-        let qb = query[i - 1];
-        for j in 1..=n {
-            let d = prev[j - 1] + (qb != text[j - 1]) as u32;
-            let u = prev[j] + 1;
-            let l = cur[j - 1] + 1;
-            cur[j] = d.min(u).min(l);
+
+    // Fast zero-allocation stack path for DNA queries up to 256 bp (covers >99% of monomers).
+    if m <= 256 && query.iter().all(|&b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+        let n_words = (m + 63) / 64;
+        let last_w = (m - (n_words - 1) * 64) as u32;
+        let mut eq = [[0u64; 5]; 4];
+        for (pos, &qb) in query.iter().enumerate() {
+            eq[pos >> 6][acgt_slot(qb)] |= 1u64 << (pos & 63);
         }
-        std::mem::swap(&mut prev, &mut cur);
+        let mut vp = [u64::MAX; 4];
+        let mut vn = [0u64; 4];
+        if last_w < 64 {
+            vp[n_words - 1] = (1u64 << last_w) - 1;
+        }
+        let mut score = m as i32;
+        let mut best = score;
+        for &tb in text {
+            let slot = acgt_slot(tb);
+            let mut d_in = 0i32;
+            for wi in 0..n_words {
+                let w = if wi + 1 == n_words { last_w } else { 64 };
+                let (nvp, nvn, d_out) = myers_three_slope_step(vp[wi], vn[wi], eq[wi][slot], d_in, w);
+                vp[wi] = nvp;
+                vn[wi] = nvn;
+                d_in = d_out;
+            }
+            score += d_in;
+            if score < best {
+                best = score;
+            }
+        }
+        return Some(best as u32);
     }
-    prev.iter().min().copied()
+
+    // General multi-word Myers path for arbitrary bytes up to MAX_ALIGN_LEN.
+    let n_words = (m + 63) / 64;
+    let last_w = (m - (n_words - 1) * 64) as u32;
+    let mut eq_masks = vec![[0u64; 256]; n_words];
+    for (pos, &qb) in query.iter().enumerate() {
+        eq_masks[pos >> 6][qb as usize] |= 1u64 << (pos & 63);
+    }
+    let mut vp = vec![u64::MAX; n_words];
+    let mut vn = vec![0u64; n_words];
+    if last_w < 64 {
+        vp[n_words - 1] = (1u64 << last_w) - 1;
+    }
+    let mut score = m as i32;
+    let mut best = score;
+    for &tb in text {
+        let mut d_in = 0i32;
+        for wi in 0..n_words {
+            let w = if wi + 1 == n_words { last_w } else { 64 };
+            let (nvp, nvn, d_out) =
+                myers_three_slope_step(vp[wi], vn[wi], eq_masks[wi][tb as usize], d_in, w);
+            vp[wi] = nvp;
+            vn[wi] = nvn;
+            d_in = d_out;
+        }
+        score += d_in;
+        if score < best {
+            best = score;
+        }
+    }
+    Some(best as u32)
 }
 
 /// Global alignment of `query` to `reference`: for each reference position,
@@ -221,6 +308,31 @@ mod tests {
         for q in [&b"TTACAG"[..], b"ACGGAT", b"CATTTAC", b"GGGGGG"] {
             assert_eq!(fit_cost(q, text), fit(q, text).map(|f| f.cost));
         }
+    }
+
+    #[test]
+    fn fit_cost_matches_fit_across_multiword_boundaries_and_non_acgt() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_base = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            b"ACGT"[((seed >> 60) & 3) as usize]
+        };
+        let text: Vec<u8> = (0..520).map(|_| next_base()).collect();
+        for m in [1usize, 63, 64, 65, 127, 128, 129, 171, 255, 256, 257, 340] {
+            let mut q: Vec<u8> = text[90..90 + m].to_vec();
+            for k in (0..m).step_by(17) {
+                q[k] = next_base();
+            }
+            if m > 20 {
+                q.remove(m / 3);
+                q.insert((2 * m) / 3, b'G');
+            }
+            assert_eq!(fit_cost(&q, &text), fit(&q, &text).map(|f| f.cost), "m={}", m);
+        }
+        // Non-ACGT fallback check
+        let mut q_n = text[50..180].to_vec();
+        q_n[70] = b'N';
+        assert_eq!(fit_cost(&q_n, &text), fit(&q_n, &text).map(|f| f.cost));
     }
 
     #[test]

@@ -253,9 +253,37 @@ fn find_split_positions_by_ed(
             continue;
         }
 
+        // Seed upper bound at expected_abs (and at the first exact 8-mer prefix match
+        // of the template inside the window) so bounded SIMD edit distance immediately
+        // uses a narrow diagonal band while preserving exact `(best_ed, first_pos)` ties.
+        let mut seed_min = usize::MAX;
+        let probe_expected = expected_abs.clamp(window_start, window_end);
+        let cand_exp = &seq[probe_expected..(probe_expected + compare_len).min(end)];
+        if !cand_exp.is_empty() {
+            seed_min = fast_edit_distance_bounded(effective_tmpl, cand_exp, usize::MAX);
+        }
+        if seed_min > 0 && compare_len >= 8 && window_end >= window_start {
+            let prefix8 = &effective_tmpl[..8];
+            let scan_end = (window_end + 8).min(end);
+            if scan_end >= window_start + 8 {
+                if let Some(rel) = seq[window_start..scan_end].windows(8).position(|w| w == prefix8) {
+                    let p8 = window_start + rel;
+                    if p8 <= window_end {
+                        let cand8 = &seq[p8..(p8 + compare_len).min(end)];
+                        if !cand8.is_empty() {
+                            let ed8 = fast_edit_distance_bounded(effective_tmpl, cand8, seed_min.saturating_sub(1));
+                            if ed8 < seed_min {
+                                seed_min = ed8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Find position with minimum ED between template prefix and the candidate prefix
         let mut best_pos = expected_abs;
-        let mut best_ed = usize::MAX;
+        let mut best_ed = seed_min.saturating_add(1);
 
         for pos in window_start..=window_end {
             let monomer_end = (pos + compare_len).min(end);
@@ -265,10 +293,13 @@ fn find_split_positions_by_ed(
                 continue;
             }
 
-            let ed = fast_edit_distance_bounded(effective_tmpl, candidate, best_ed);
+            let ed = fast_edit_distance_bounded(effective_tmpl, candidate, best_ed.saturating_sub(1));
             if ed < best_ed {
                 best_ed = ed;
                 best_pos = pos;
+                if best_ed == 0 {
+                    break;
+                }
             }
         }
 

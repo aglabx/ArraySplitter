@@ -548,6 +548,25 @@ Options:
 
 ## Releases
 
+- **v1.13.0** accelerates both passes and cuts peak memory more than twofold while preserving 100% byte-identical
+  outputs on both regression manifests (`zfinch_own_anchor.manifest.tsv` and `zfinch_iter2.manifest.tsv`):
+  - **Three-slope bit-parallel semi-global Myers (`align.rs`):** extends Myers' 64-bit column recurrence to negative
+    top-boundary carries ($\delta_0 \in \{-1, 0, +1\}$ via `X = PM | VN | [δ0 == -1]` and `HN' = (HN << 1) | [δ0 == -1]`),
+    computing exact circular placement identity (`fit_cost` / `place_identity`) in $O(\lceil m/64 \rceil n)$ word operations
+    with zero heap allocation for monomers $\le 256$ bp and zero traceback allocation during HOR start-phase scoring.
+  - **Bit-plane autocorrelation, prefix-sieve anchor discovery, and seeded multiplet splitting (`autocorrelation.rs`, `anchor_by_period.rs`, `multiplet_split.rs`):**
+    packs ACGT sequences into two 64-bit bit-planes (`64` lag comparisons per `popcnt`), replaces 11 slice-hashing passes
+    with 2-bit rolling codes gated by a 10-mer prefix monotonicity sieve, and seeds bounded SIMD edit distance at the
+    expected boundary and exact 8-mer prefix hits.
+  - **Strip-checkpointed periodic Viterbi DP and L2 11-mer bitset (`periodic.rs`, `phase_template.rs`):** replaces dense
+    $(n + 1) \times S$ (`200–340 MB`/thread) traceback tables with 256-row checkpoints (`<= 1.5 MB` reusable strip, skipping
+    spacer stretches directly) and separated SIMD vertical/diagonal proposals, and indexes family 11-mers in a 512-KB exact
+    bitset scanned on both strands simultaneously in one rolling pass.
+  - **LPT parallel dispatch and constant-memory binary spool (`main.rs`):** schedules arrays longest-first across worker
+    threads (~390% CPU on 4 threads) and streams formatted records through an indexed temporary spool (`80 bytes`/array in
+    RAM), eliminating multi-gigabyte in-memory TSV sorting. On the 60.01-Mb zebra finch panel (`-t 4`), wall time drops
+    from `23.6 s` to `12.5 s` (`--no-phase-sync`, `168 MB` RSS) and from `45.3 s` to `27.1 s` (default `--phase-sync`,
+    `228 MB` RSS vs `480 MB` in v1.12.0).
 - **v1.12.0** makes the k-mer phase lattice two-stranded (`phase_cuts_two_strands`, `layout_from_template_two_strands`):
   forward and reverse-complement monomers share one dihedral boundary lattice at template position 0 (`template_rc`,
   `structure = inversion`), recovering micro-inversions below the 5% whole-array threshold without phase drift.

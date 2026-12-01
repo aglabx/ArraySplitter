@@ -144,6 +144,7 @@ pub use recursive_hor::{
     decompose_hors_to_base,
     decompose_hors_to_base_seqs,
     recursive_result_from_leaves,
+    recursive_result_from_leaves_with_adj,
     DEFAULT_MIN_SUBMONOMER_LEN,
     DEFAULT_AUTOCORR_THRESHOLD,
 };

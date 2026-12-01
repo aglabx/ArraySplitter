@@ -4,7 +4,7 @@
 
 use clap::Parser;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::mpsc::{self, SyncSender, Receiver};
 use std::sync::atomic::{AtomicUsize, AtomicU64, Ordering};
@@ -19,10 +19,10 @@ use arraysplitter_rs::{
     decompose_array, decompose_array_with_cuts, decompose_array_autocorr,
     apply_all_heuristics, parse_cuts, get_revcomp,
     decompose::is_canonical_orientation,
-    recursive_hor::{RecursiveResult, decompose_hors_to_base, recursive_result_from_leaves, DEFAULT_MIN_SUBMONOMER_LEN},
+    recursive_hor::{RecursiveResult, decompose_hors_to_base, recursive_result_from_leaves_with_adj, DEFAULT_MIN_SUBMONOMER_LEN},
     config::{AutocorrParams, PeriodFinder},
     constellation::LevelRegime,
-    phase_msa::{best_family, build_msa_templates, extend_msa_templates, find_descent, monomer_centers, place, star_consensus, MsaCandidate, MIN_ARRAY_IDENTITY},
+    phase_msa::{best_family, build_msa_templates, extend_msa_templates, find_descent, monomer_centers, place_identity, star_consensus, MsaCandidate, MIN_ARRAY_IDENTITY},
     periodic::{wrap_align_family, Segment},
     structure::{find_descent_structured, find_mixed, fit_array, Shape, MIXED_MAX_YIELD},
     phase_template::{
@@ -78,30 +78,30 @@ fn compute_consensus(monomers: &[&str]) -> (String, String, String) {
 
     // Use median length as consensus length
     let mut lengths: Vec<usize> = monomers.iter().map(|m| m.len()).collect();
-    lengths.sort();
+    lengths.sort_unstable();
     let consensus_len = lengths[lengths.len() / 2];
+
+    let mut col_counts = vec![[0u32; 4]; consensus_len];
+    for monomer in monomers {
+        let bytes = monomer.as_bytes();
+        let lim = bytes.len().min(consensus_len);
+        for pos in 0..lim {
+            match bytes[pos] {
+                b'A' | b'a' => col_counts[pos][0] += 1,
+                b'C' | b'c' => col_counts[pos][1] += 1,
+                b'G' | b'g' => col_counts[pos][2] += 1,
+                b'T' | b't' => col_counts[pos][3] += 1,
+                _ => {}
+            }
+        }
+    }
 
     let mut consensus = String::with_capacity(consensus_len);
     let mut iupac = String::with_capacity(consensus_len);
     let mut quality = String::with_capacity(consensus_len);
 
-    for pos in 0..consensus_len {
-        let mut counts = [0u32; 4]; // A, C, G, T
-        let mut total = 0u32;
-
-        for monomer in monomers {
-            let bytes = monomer.as_bytes();
-            if pos < bytes.len() {
-                match bytes[pos] {
-                    b'A' | b'a' => { counts[0] += 1; total += 1; },
-                    b'C' | b'c' => { counts[1] += 1; total += 1; },
-                    b'G' | b'g' => { counts[2] += 1; total += 1; },
-                    b'T' | b't' => { counts[3] += 1; total += 1; },
-                    _ => {},
-                }
-            }
-        }
-
+    for counts in &col_counts {
+        let total = counts[0] + counts[1] + counts[2] + counts[3];
         if total == 0 {
             consensus.push('N');
             iupac.push('N');
@@ -109,43 +109,39 @@ fn compute_consensus(monomers: &[&str]) -> (String, String, String) {
             continue;
         }
 
-        // Find most common base for consensus
         let (best_idx, &best_count) = counts.iter().enumerate()
             .max_by_key(|(_, &c)| c)
             .unwrap();
 
         let support = best_count as f64 / total as f64;
-
-        // Consensus: always uppercase (quality digits show conservation)
         let base_upper = match best_idx {
             0 => 'A', 1 => 'C', 2 => 'G', 3 => 'T', _ => 'N',
         };
         consensus.push(base_upper);
 
-        // Quality: digit 0-9 representing support fraction
-        // 9 = 90-100%, 8 = 80-89%, ..., 0 = 0-9%
         let digit = (support * 10.0).min(9.99) as u8;
         quality.push((b'0' + digit) as char);
 
-        // IUPAC: include bases with frequency ≥ 20%
-        let threshold = (total as f64 * 0.2) as u32;
-        let present: Vec<usize> = (0..4)
-            .filter(|&i| counts[i] >= threshold.max(1))
-            .collect();
-
-        let iupac_char = match present.as_slice() {
-            [0] => 'A', [1] => 'C', [2] => 'G', [3] => 'T',
-            [0, 2] => 'R', // A+G purine
-            [1, 3] => 'Y', // C+T pyrimidine
-            [1, 2] => 'S', // G+C strong
-            [0, 3] => 'W', // A+T weak
-            [2, 3] => 'K', // G+T keto
-            [0, 1] => 'M', // A+C amino
-            [1, 2, 3] => 'B', // not A
-            [0, 2, 3] => 'D', // not C
-            [0, 1, 3] => 'H', // not G
-            [0, 1, 2] => 'V', // not T
-            [0, 1, 2, 3] => 'N',
+        let threshold = ((total as f64 * 0.2) as u32).max(1);
+        let p0 = counts[0] >= threshold;
+        let p1 = counts[1] >= threshold;
+        let p2 = counts[2] >= threshold;
+        let p3 = counts[3] >= threshold;
+        let iupac_char = match (p0, p1, p2, p3) {
+            (true, false, false, false) => 'A',
+            (false, true, false, false) => 'C',
+            (false, false, true, false) => 'G',
+            (false, false, false, true) => 'T',
+            (true, false, true, false) => 'R',
+            (false, true, false, true) => 'Y',
+            (false, true, true, false) => 'S',
+            (true, false, false, true) => 'W',
+            (false, false, true, true) => 'K',
+            (true, true, false, false) => 'M',
+            (false, true, true, true) => 'B',
+            (true, false, true, true) => 'D',
+            (true, true, false, true) => 'H',
+            (true, true, true, false) => 'V',
             _ => 'N',
         };
         iupac.push(iupac_char);
@@ -480,6 +476,8 @@ struct OwnDecomp {
     leaf_heterogeneous: bool,
     /// [`homogeneity`] of the array (None when it has no medoid leaf).
     homogeneity: Option<f64>,
+    /// Cached [`own_leaf_cuts`] on `self.reversed` strand from pass 1.
+    leaf_cuts: Option<Vec<u32>>,
 }
 
 impl OwnDecomp {
@@ -522,6 +520,7 @@ impl OwnDecomp {
             regime: *regime,
             leaf_heterogeneous: false,
             homogeneity: None,
+            leaf_cuts: None,
         })
     }
 
@@ -973,7 +972,7 @@ fn process_array(
                         Some(f) => {
                             let wa = &f.alignment;
                             let mut lay = layout_from_cuts(&working_array, &decomposition, period, template.len(), wa.cuts.clone(), |s: &[u8]| {
-                                place(s, t).map_or(0.0, |x| x.identity)
+                                place_identity(s, t).unwrap_or(0.0)
                             });
                             let spacers: Vec<(usize, usize)> = wa.segments.iter().filter_map(|g| match g {
                                 Segment::Spacer { start, end } if end - start >= template.len() / 2 => Some((*start, *end)),
@@ -990,7 +989,11 @@ fn process_array(
                             }
                             if expert == "mixed" || expert == "short_to_long" {
                                 // The rest of a mixed array: its own short period.
-                                let own_cuts = own_leaf_cuts(&decomposition, &monomer_sources, period, method, autocorr_params);
+                                let own_cuts = cached
+                                    .filter(|c| c.reversed == was_reversed)
+                                    .and_then(|c| c.leaf_cuts.as_ref())
+                                    .map(|lc| lc.iter().map(|&x| x as usize).collect::<Vec<_>>())
+                                    .unwrap_or_else(|| own_leaf_cuts(&decomposition, &monomer_sources, period, method, autocorr_params));
                                 lay.leaves = split_at_own_cuts(std::mem::take(&mut lay.leaves), "spacer", "own_in_spacer", &own_cuts, &working_array);
                                 own_segments_at_flanks(&mut lay, &own_cuts, &working_array);
                             }
@@ -1016,7 +1019,7 @@ fn process_array(
                     match wrap_align_family(working_array.as_bytes(), &template.all_variants()).map(|x| x.0) {
                         Some(wa) => {
                             let mut lay = layout_from_cuts(&working_array, &decomposition, period, template.len(), wa.cuts.clone(), |s: &[u8]| {
-                                place(s, t).map_or(0.0, |x| x.identity)
+                                place_identity(s, t).unwrap_or(0.0)
                             });
                             let spacers: Vec<(usize, usize)> = wa.segments.iter().filter_map(|g| match g {
                                 Segment::Spacer { start, end } if end - start >= template.len() / 2 => Some((*start, *end)),
@@ -1032,7 +1035,11 @@ fn process_array(
             if layout.leaves.iter().any(|l| l.source == "template_gap") {
                 // Where the template could not place cuts, use the array's own
                 // leaf boundaries (own anchor / constellation of v1.9.x).
-                let cuts = own_leaf_cuts(&decomposition, &monomer_sources, period, method, autocorr_params);
+                let cuts = cached
+                    .filter(|c| c.reversed == was_reversed)
+                    .and_then(|c| c.leaf_cuts.as_ref())
+                    .map(|lc| lc.iter().map(|&x| x as usize).collect::<Vec<_>>())
+                    .unwrap_or_else(|| own_leaf_cuts(&decomposition, &monomer_sources, period, method, autocorr_params));
                 layout.leaves = fill_gaps_with_own_cuts(
                     std::mem::take(&mut layout.leaves), &cuts, template.len(), &working_array,
                 );
@@ -1166,7 +1173,32 @@ fn process_array(
             .zip(matched)
             .map(|(p, (_, m))| p.templates.templates[m.template_idx].len())
             .unwrap_or(period);
-        recursive_result_from_leaves(leaves, leaf_period)
+        // When template leaves coincide 1-to-1 with the top-level `"monomer"` pieces,
+        // reuse the adjacent edit distances and consensus already computed above.
+        let mono_indices: Vec<usize> = (0..decomposition.len())
+            .filter(|&i| piece_types[i] == "monomer")
+            .collect();
+        let exact_monomer_leaves = !candidate_only
+            && leaves.len() == mono_indices.len()
+            && leaves.iter().zip(mono_indices.iter()).all(|(l, &mi)| {
+                l.parent == mi && l.seq == decomposition[mi]
+            });
+        if exact_monomer_leaves {
+            let mut adj = Vec::with_capacity(leaves.len().saturating_sub(1));
+            for k in 0..leaves.len().saturating_sub(1) {
+                let mi = mono_indices[k];
+                let d = if mono_indices[k + 1] == mi + 1 {
+                    ed_nexts[mi]
+                } else {
+                    edit_distance(&leaves[k].seq, &leaves[k + 1].seq)
+                };
+                adj.push(d);
+            }
+            let pre_cons = Some((consensus_seq.clone(), iupac_str.clone(), quality_str.clone()));
+            recursive_result_from_leaves_with_adj(leaves, leaf_period, Some(&adj), pre_cons)
+        } else {
+            recursive_result_from_leaves_with_adj(leaves, leaf_period, None, None)
+        }
     } else if !hor_monomer_seqs.is_empty() {
         decompose_hors_to_base(
             &hor_monomer_seqs,
@@ -1296,7 +1328,7 @@ fn medoid_leaf(leaves: &[&str]) -> Option<(String, usize)> {
 /// most satellites); heterogeneous HORs of diverged monomers score low.
 fn homogeneity(array: &str, medoid: &str) -> f64 {
     match arraysplitter_rs::PhaseTemplate::new("self", medoid, "") {
-        Ok(t) => TemplateSet::new(vec![t]).ok().and_then(|set| set.assign(array)).map_or(0.0, |m| m.score),
+        Ok(t) => t.best_strand_score(array.as_bytes()),
         Err(_) => 0.0,
     }
 }
@@ -1307,6 +1339,7 @@ fn homogeneity(array: &str, medoid: &str) -> f64 {
 /// arrays read).
 fn collect_template_candidates(
     input_path: &str,
+    lpt_entries: Vec<OrderedFastaEntry>,
     num_workers: usize,
     cuts: &Option<Vec<String>>,
     depth: usize,
@@ -1318,7 +1351,7 @@ fn collect_template_candidates(
     route_homogeneity: f64,
     family_variants: usize,
 ) -> (Vec<TemplateCandidate>, Vec<MsaCandidate>, Vec<Option<OwnDecomp>>, usize) {
-    let (input_tx, input_rx) = mpsc::sync_channel::<Option<InputRecord>>(num_workers * 2);
+    let (input_tx, input_rx) = mpsc::sync_channel::<Option<(usize, InputRecord)>>(num_workers * 2);
     type Pass1 = (usize, Option<TemplateCandidate>, Option<MsaCandidate>, Option<OwnDecomp>);
     let (cand_tx, cand_rx) = mpsc::sync_channel::<Option<Pass1>>(num_workers * 2);
     let total_count = Arc::new(AtomicUsize::new(0));
@@ -1327,7 +1360,7 @@ fn collect_template_candidates(
     let reader_total = Arc::clone(&total_count);
     let path = input_path.to_string();
     let reader = thread::spawn(move || {
-        reader_thread(path, input_tx, num_workers, reader_total, total_bp);
+        reader_thread_lpt(path, lpt_entries, input_tx, num_workers, reader_total, total_bp);
     });
 
     let input_rx = Arc::new(std::sync::Mutex::new(input_rx));
@@ -1344,7 +1377,7 @@ fn collect_template_candidates(
                 rx.recv()
             };
             match record {
-                Ok(Some(input)) => {
+                Ok(Some((_rank, input))) => {
                     let upper = input.sequence.to_uppercase();
                     let reversed = !is_canonical_orientation(&upper);
                     let working = if reversed { get_revcomp(&upper) } else { upper };
@@ -1387,6 +1420,25 @@ fn collect_template_candidates(
                         c.leaf_heterogeneous = leaf_het;
                         c.consensus = consensus;
                         c.homogeneity = homog;
+                        // Cache `own_leaf_cuts` directly from `own.0` + `rec.recursive_result.base_monomers`
+                        // so pass 2 never reruns recursive descent on `template_gap` / `spacer` arrays.
+                        let mut starts = Vec::with_capacity(own.0.len());
+                        let mut acc = 0usize;
+                        for p_seq in &own.0 {
+                            starts.push(acc);
+                            acc += p_seq.len();
+                        }
+                        let mut lcuts: Vec<u32> = starts.iter().map(|&x| x as u32).collect();
+                        lcuts.push(acc as u32);
+                        let mut cursor: rustc_hash::FxHashMap<usize, usize> = rustc_hash::FxHashMap::default();
+                        for bm in &rec.recursive_result.base_monomers {
+                            let cur = cursor.entry(bm.hor_idx).or_insert(starts[bm.hor_idx]);
+                            lcuts.push(*cur as u32);
+                            *cur += bm.sequence.len();
+                        }
+                        lcuts.sort_unstable();
+                        lcuts.dedup();
+                        c.leaf_cuts = Some(lcuts);
                     }
                     let kmer_cand = if long && !use_consensus { medoid } else { None };
                     tx.send(Some((input.index, kmer_cand, msa, cache))).expect("Failed to send candidate");
@@ -1449,63 +1501,136 @@ fn write_templates_fasta(path: &str, set: &TemplateSet) -> std::io::Result<()> {
     w.flush()
 }
 
-/// Reader thread: reads FASTA and sends records to channel
-fn reader_thread(
+/// Pre-indexed FASTA entry carrying both its canonical `natural_cmp` output rank
+/// and its byte span for Longest-Processing-Time-First (LPT) worker dispatch.
+#[derive(Clone)]
+struct OrderedFastaEntry {
+    orig_index: usize,
+    natural_rank: usize,
+    id: String,
+    byte_offset: u64,
+    byte_len: u64,
+}
+
+/// Index non-empty FASTA records, assign `natural_rank` in `natural_cmp` order,
+/// and return them sorted descending by `byte_len` (LPT scheduling) so megabase
+/// arrays start immediately across all worker cores without tail stragglers.
+fn scan_fasta_lpt_order(input_path: &str) -> (Vec<OrderedFastaEntry>, bool) {
+    let file = File::open(input_path).expect("Failed to open input file");
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut pos: u64 = 0;
+
+    let mut entries: Vec<OrderedFastaEntry> = Vec::new();
+    let mut current_id = String::new();
+    let mut current_offset: u64 = 0;
+    let mut has_seq = false;
+    let mut orig_index: usize = 0;
+
+    loop {
+        line.clear();
+        let line_start = pos;
+        let bytes_read = reader.read_line(&mut line).expect("Failed to read line");
+        if bytes_read == 0 {
+            break;
+        }
+        pos += bytes_read as u64;
+        let trimmed = line.trim();
+        if trimmed.starts_with('>') {
+            if !current_id.is_empty() && has_seq {
+                entries.push(OrderedFastaEntry {
+                    orig_index,
+                    natural_rank: 0,
+                    id: current_id,
+                    byte_offset: current_offset,
+                    byte_len: line_start.saturating_sub(current_offset),
+                });
+                orig_index += 1;
+            }
+            let header = &trimmed[1..];
+            let parts: Vec<&str> = header.splitn(2, |c| c == ' ' || c == '\t').collect();
+            current_id = parts[0].to_string();
+            current_offset = line_start;
+            has_seq = false;
+        } else if !trimmed.is_empty() {
+            has_seq = true;
+        }
+    }
+    if !current_id.is_empty() && has_seq {
+        entries.push(OrderedFastaEntry {
+            orig_index,
+            natural_rank: 0,
+            id: current_id,
+            byte_offset: current_offset,
+            byte_len: pos.saturating_sub(current_offset),
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        natural_cmp(&a.id, &b.id).then_with(|| a.orig_index.cmp(&b.orig_index))
+    });
+    let has_ambig = entries.windows(2).any(|w| {
+        natural_cmp(&w[0].id, &w[1].id) == std::cmp::Ordering::Equal
+    });
+    for (rank, e) in entries.iter_mut().enumerate() {
+        e.natural_rank = rank;
+    }
+
+    entries.sort_by(|a, b| {
+        b.byte_len.cmp(&a.byte_len).then_with(|| a.orig_index.cmp(&b.orig_index))
+    });
+    (entries, has_ambig)
+}
+
+/// LPT reader thread: dispatches pre-indexed FASTA records longest-first so all
+/// worker threads stay saturated from start to finish.
+fn reader_thread_lpt(
     input_path: String,
-    tx: SyncSender<Option<InputRecord>>,
+    entries: Vec<OrderedFastaEntry>,
+    tx: SyncSender<Option<(usize, InputRecord)>>,
     num_workers: usize,
     total_count: Arc<AtomicUsize>,
     total_bp: Arc<AtomicU64>,
 ) {
-    let file = File::open(&input_path).expect("Failed to open input file");
-    let reader = BufReader::new(file);
-
-    let mut current_id = String::new();
-    let mut current_seq = String::new();
-    let mut count = 0;
+    let mut reader = BufReader::new(File::open(&input_path).expect("Failed to open input file"));
+    total_count.store(entries.len(), Ordering::SeqCst);
     let mut bp: u64 = 0;
+    let mut line = String::new();
 
-    for line in reader.lines() {
-        let line = line.expect("Failed to read line");
-        let trimmed = line.trim();
-
-        if trimmed.starts_with('>') {
-            // Send previous record if exists
-            if !current_id.is_empty() && !current_seq.is_empty() {
-                bp += current_seq.len() as u64;
-                tx.send(Some(InputRecord {
-                    index: count,
-                    id: current_id.clone(),
-                    sequence: current_seq.clone(),
-                })).expect("Failed to send record");
-                count += 1;
+    for entry in entries {
+        reader
+            .seek(SeekFrom::Start(entry.byte_offset))
+            .expect("Failed to seek input file");
+        line.clear();
+        reader.read_line(&mut line).expect("Failed to read header line");
+        let mut seq = String::with_capacity(entry.byte_len as usize);
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).expect("Failed to read sequence line");
+            if n == 0 {
+                break;
             }
-
-            // Parse new header
-            let header = &trimmed[1..];
-            let parts: Vec<&str> = header.splitn(2, |c| c == ' ' || c == '\t').collect();
-            current_id = parts[0].to_string();
-            current_seq = String::new();
-        } else if !trimmed.is_empty() {
-            current_seq.push_str(trimmed);
+            let trimmed = line.trim();
+            if trimmed.starts_with('>') {
+                break;
+            }
+            if !trimmed.is_empty() {
+                seq.push_str(trimmed);
+            }
         }
+        bp += seq.len() as u64;
+        tx.send(Some((
+            entry.natural_rank,
+            InputRecord {
+                index: entry.orig_index,
+                id: entry.id,
+                sequence: seq,
+            },
+        )))
+        .expect("Failed to send LPT record");
     }
 
-    // Send last record
-    if !current_id.is_empty() && !current_seq.is_empty() {
-        bp += current_seq.len() as u64;
-        tx.send(Some(InputRecord {
-            index: count,
-            id: current_id,
-            sequence: current_seq,
-        })).expect("Failed to send last record");
-        count += 1;
-    }
-
-    total_count.store(count, Ordering::SeqCst);
     total_bp.store(bp, Ordering::SeqCst);
-
-    // Send termination signals for all workers
     for _ in 0..num_workers {
         tx.send(None).expect("Failed to send termination");
     }
@@ -1883,396 +2008,482 @@ fn sort_tsv_with_type_priority(path: &str) {
     }
 }
 
-/// Writer thread: receives results and writes to files (streaming, no memory accumulation)
+/// Writer thread: receives `(natural_rank, OutputRecord)` from LPT workers,
+/// spools each array's formatted chunks to disk immediately (`O(1)` array RAM),
+/// and reassembles canonical `natural_cmp` output order sequentially at the end.
 fn writer_thread(
-    rx: Receiver<Option<OutputRecord>>,
+    rx: Receiver<Option<(usize, OutputRecord)>>,
     output_prefix: String,
     total_count: Arc<AtomicUsize>,
     num_workers: usize,
     collect_stats: bool,
     top_outliers: usize,
     templates_active: bool,
+    needs_disk_sort: bool,
 ) {
     let output_file = format!("{}.decomposed.fasta", output_prefix);
     let hors_file = format!("{}.hors.tsv", output_prefix);
     let monomers_file = format!("{}.monomers.tsv", output_prefix);
     let lengths_file = format!("{}.lengths", output_prefix);
     let summary_file = format!("{}.summary.tsv", output_prefix);
+    let spool_path = format!("{}._spool.{}.bin", output_prefix, std::process::id());
 
-    let mut fw = BufWriter::new(File::create(&output_file).expect("Failed to create output file"));
-    let mut fw_hors = BufWriter::new(File::create(&hors_file).expect("Failed to create HORs file"));
-    let mut fw_monomers = BufWriter::new(File::create(&monomers_file).expect("Failed to create monomers file"));
-    let mut fw_lengths = BufWriter::new(File::create(&lengths_file).expect("Failed to create lengths file"));
-    let mut fw_summary = BufWriter::new(File::create(&summary_file).expect("Failed to create summary file"));
+    let mut out_fasta = BufWriter::new(File::create(&output_file).expect("Failed to create output file"));
+    let mut out_hors = BufWriter::new(File::create(&hors_file).expect("Failed to create HORs file"));
+    let mut out_monomers = BufWriter::new(File::create(&monomers_file).expect("Failed to create monomers file"));
+    let mut out_lengths = BufWriter::new(File::create(&lengths_file).expect("Failed to create lengths file"));
+    let mut out_summary = BufWriter::new(File::create(&summary_file).expect("Failed to create summary file"));
 
-    // HORs TSV header (HOR-level decomposition). `level` distinguishes top-level
-    // HOR units (level=1, the existing rows) from intermediate sub-HORs produced
-    // by recursive decomposition (level>=2). `parent_idx` references the idx of
-    // the parent row at level (level-1); -1 at level 1 (no parent above the array).
-    writeln!(fw_hors, "array_id\ttype\tidx\tlength\tsource\ted_tmpl\ted_prev\ted_next\tperiod\tautocorr\tn_expected\ted_per_bp\tcv\tcut_sequence\torientation\tsequence\tlevel\tparent_idx").unwrap();
-
-    // Monomers TSV header. `parent_idx` now references the deepest HOR row in
-    // hors.tsv that encloses the leaf (idx_within_level at `parent_level`).
-    // For leaves emitted directly under a top-level HOR, parent_level=1.
-    writeln!(fw_monomers, "array_id\ttype\tidx\tlength\tsource\ted_tmpl\ted_prev\ted_next\tperiod\tautocorr\tn_expected\ted_per_bp\tcv\tcut_sequence\torientation\tparent_idx\tsequence\tparent_level").unwrap();
-
-    // Summary TSV header (one row per array with HOR and monomer statistics + consensus)
-    writeln!(fw_summary, "array_id\tarray_length\torientation\tmethod\thor_period\thor_autocorr\thor_n_monomers\thor_mean_ed_tmpl\thor_mean_ed_prev\thor_cv\thor_consensus\thor_iupac\thor_quality\tmono_period\tmono_autocorr\tmono_n_monomers\tmono_mean_ed_tmpl\tmono_mean_ed_prev\tmono_cv\tmono_consensus\tmono_iupac\tmono_quality\tcut_sequence\tperiod_classes\tstatus\tfamily_id\tphase_source\ttemplate_score\tphase_expert\thomogeneity\tstructure").unwrap();
+    writeln!(out_hors, "array_id\ttype\tidx\tlength\tsource\ted_tmpl\ted_prev\ted_next\tperiod\tautocorr\tn_expected\ted_per_bp\tcv\tcut_sequence\torientation\tsequence\tlevel\tparent_idx").unwrap();
+    writeln!(out_monomers, "array_id\ttype\tidx\tlength\tsource\ted_tmpl\ted_prev\ted_next\tperiod\tautocorr\tn_expected\ted_per_bp\tcv\tcut_sequence\torientation\tparent_idx\tsequence\tparent_level").unwrap();
+    writeln!(out_summary, "array_id\tarray_length\torientation\tmethod\thor_period\thor_autocorr\thor_n_monomers\thor_mean_ed_tmpl\thor_mean_ed_prev\thor_cv\thor_consensus\thor_iupac\thor_quality\tmono_period\tmono_autocorr\tmono_n_monomers\tmono_mean_ed_tmpl\tmono_mean_ed_prev\tmono_cv\tmono_consensus\tmono_iupac\tmono_quality\tcut_sequence\tperiod_classes\tstatus\tfamily_id\tphase_source\ttemplate_score\tphase_expert\thomogeneity\tstructure").unwrap();
 
     let mut processed = 0;
     let mut finished_workers = 0;
     let mut total_monomers = 0;
 
     // Collect per-array stats if requested (only stats, not full results)
-    let mut all_stats: Vec<ArrayStats> = Vec::new();
+    let mut all_stats: Vec<(usize, ArrayStats)> = Vec::new();
 
     // Arrays per phase_source value (reported at the end when templates are used).
     let mut phase_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut expert_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
 
-    // Streaming: write each result immediately as it arrives
-    loop {
-        match rx.recv() {
-            Ok(Some(result)) => {
-                processed += 1;
+    let mut spool_w = BufWriter::with_capacity(
+        256 * 1024,
+        File::create(&spool_path).expect("Failed to create temporary spool file"),
+    );
+    let mut spool_pos: u64 = 0;
+    let mut spans: Vec<Option<[(u64, u64); 5]>> = Vec::new();
 
-                // Progress output
-                let total = total_count.load(Ordering::SeqCst);
-                if total > 0 {
-                    eprint!("\r{} - arraysplitter - INFO - Decomposing: {}/{} arrays ({:.1}%)",
-                        timestamp(), processed, total, (processed as f64 / total as f64) * 100.0);
+    let mut fw: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut fw_hors: Vec<u8> = Vec::with_capacity(128 * 1024);
+    let mut fw_monomers: Vec<u8> = Vec::with_capacity(128 * 1024);
+    let mut fw_lengths: Vec<u8> = Vec::with_capacity(8 * 1024);
+    let mut fw_summary: Vec<u8> = Vec::with_capacity(4 * 1024);
+
+    let mut format_one = |rank: usize,
+                          result: OutputRecord,
+                          fw: &mut Vec<u8>,
+                          fw_hors: &mut Vec<u8>,
+                          fw_monomers: &mut Vec<u8>,
+                          fw_lengths: &mut Vec<u8>,
+                          fw_summary: &mut Vec<u8>| {
+        processed += 1;
+
+        // Progress output
+        let total = total_count.load(Ordering::SeqCst);
+        if total > 0 {
+            eprint!(
+                "\r{} - arraysplitter - INFO - Decomposing: {}/{} arrays ({:.1}%)",
+                timestamp(),
+                processed,
+                total,
+                (processed as f64 / total as f64) * 100.0
+            );
+        }
+
+        total_monomers += result.monomers.len();
+
+        let cut_seq = &result.cut_sequence;
+        let orientation = if result.was_reversed { "rev" } else { "fwd" };
+
+        let autocorr_str = result
+            .autocorr_value
+            .map(|v| format!("{:.4}", v))
+            .unwrap_or_else(|| "-".to_string());
+        let n_expected_str = if result.period > 0 {
+            format!("{}", result.array_len / result.period)
+        } else {
+            "-".to_string()
+        };
+
+        // Emit hors.tsv rows in canonical `sort_hors_tsv` priority order:
+        // 0: pred_array -> 1: flank -> 2: monomer -> 3: sub_hor (by level, idx) -> 4: array -> 5: consensus.
+        let excess_str = result
+            .autocorr_excess
+            .map(|v| format!("{:.4}", v))
+            .unwrap_or_else(|| "0".to_string());
+        writeln!(
+            fw_hors,
+            "{}\tpred_array\t{}\t{}\t{}\t{}\tNA\tNA\t{}\t{}\t{}\tNA\t0\t-\t{}\t-\t1\t-1",
+            result.header,
+            n_expected_str,
+            result.array_len,
+            result.method,
+            excess_str,
+            result.autocorr_period.map(|p| p.to_string()).unwrap_or_else(|| "0".to_string()),
+            autocorr_str,
+            n_expected_str,
+            orientation,
+        )
+        .unwrap();
+
+        for pass_flanks in [true, false] {
+            for (i, mono) in result.monomers.iter().enumerate() {
+                let is_flank = mono.piece_type == "flank";
+                if is_flank != pass_flanks {
+                    continue;
                 }
+                let ed_tmpl_str = mono.ed_tmpl.map(|v| v.to_string()).unwrap_or_else(|| "NA".to_string());
+                let ed_prev_str = mono.ed_prev.map(|v| v.to_string()).unwrap_or_else(|| "NA".to_string());
+                let ed_next_str = mono.ed_next.map(|v| v.to_string()).unwrap_or_else(|| "NA".to_string());
 
-                // Write this result immediately
-                total_monomers += result.monomers.len();
-
-                let cut_seq = &result.cut_sequence;
-                let orientation = if result.was_reversed { "rev" } else { "fwd" };
-
-                let autocorr_str = result.autocorr_value
-                    .map(|v| format!("{:.4}", v))
-                    .unwrap_or_else(|| "-".to_string());
-                let n_expected_str = if result.period > 0 {
-                    format!("{}", result.array_len / result.period)
+                let mono_len = mono.sequence.len() as f64;
+                let mono_ed_tmpl_per_bp_str = mono
+                    .ed_tmpl
+                    .map(|ed| if mono_len > 0.0 { format!("{:.4}", ed as f64 / mono_len) } else { "NA".to_string() })
+                    .unwrap_or_else(|| "NA".to_string());
+                let mono_ed_per_bp_str = mono
+                    .ed_prev
+                    .map(|ed| if mono_len > 0.0 { format!("{:.4}", ed as f64 / mono_len) } else { "NA".to_string() })
+                    .unwrap_or_else(|| "NA".to_string());
+                let size_dev = if result.period > 0 {
+                    (mono_len - result.period as f64).abs() / result.period as f64
                 } else {
-                    "-".to_string()
+                    0.0
                 };
 
-                // Write pred_array row
-                let excess_str = result.autocorr_excess
-                    .map(|v| format!("{:.4}", v))
-                    .unwrap_or_else(|| "0".to_string());
                 writeln!(
-                    fw_hors, "{}\tpred_array\t{}\t{}\t{}\t{}\tNA\tNA\t{}\t{}\t{}\tNA\t0\t-\t{}\t-\t1\t-1",
+                    fw_hors,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t1\t{}\t{:.4}\t{}\t{}\t{}\t1\t-1",
                     result.header,
-                    n_expected_str,
-                    result.array_len,
-                    result.method,
-                    excess_str,
-                    result.autocorr_period.map(|p| p.to_string()).unwrap_or_else(|| "0".to_string()),
-                    autocorr_str,
-                    n_expected_str,
-                    orientation,
-                ).unwrap();
-
-                // Write individual monomer/flank rows
-                for (i, mono) in result.monomers.iter().enumerate() {
-                    let ed_tmpl_str = mono.ed_tmpl.map(|v| v.to_string()).unwrap_or_else(|| "NA".to_string());
-                    let ed_prev_str = mono.ed_prev.map(|v| v.to_string()).unwrap_or_else(|| "NA".to_string());
-                    let ed_next_str = mono.ed_next.map(|v| v.to_string()).unwrap_or_else(|| "NA".to_string());
-
-                    let mono_len = mono.sequence.len() as f64;
-                    let mono_ed_tmpl_per_bp_str = mono.ed_tmpl
-                        .map(|ed| if mono_len > 0.0 { format!("{:.4}", ed as f64 / mono_len) } else { "NA".to_string() })
-                        .unwrap_or_else(|| "NA".to_string());
-                    let mono_ed_per_bp_str = mono.ed_prev
-                        .map(|ed| if mono_len > 0.0 { format!("{:.4}", ed as f64 / mono_len) } else { "NA".to_string() })
-                        .unwrap_or_else(|| "NA".to_string());
-                    let size_dev = if result.period > 0 {
-                        (mono_len - result.period as f64).abs() / result.period as f64
-                    } else { 0.0 };
-
-                    writeln!(
-                        fw_hors, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t1\t{}\t{:.4}\t{}\t{}\t{}\t1\t-1",
-                        result.header, mono.piece_type, i, mono.sequence.len(),
-                        mono.source, ed_tmpl_str, ed_prev_str, ed_next_str,
-                        result.period,
-                        mono_ed_tmpl_per_bp_str,
-                        mono_ed_per_bp_str,
-                        size_dev,
-                        cut_seq,
-                        orientation,
-                        mono.sequence
-                    ).unwrap();
-                }
-
-                // Write array summary row
-                let mean_ed_tmpl_str = result.mean_ed_tmpl.map(|v| format!("{:.1}", v)).unwrap_or_else(|| "NA".to_string());
-                let mean_ed_prev_str = result.mean_ed_prev.map(|v| format!("{:.1}", v)).unwrap_or_else(|| "NA".to_string());
-                let mean_ed_next_str = result.mean_ed_next.map(|v| format!("{:.1}", v)).unwrap_or_else(|| "NA".to_string());
-                let ed_per_bp_str = result.ed_per_bp.map(|v| format!("{:.4}", v)).unwrap_or_else(|| "NA".to_string());
-
-                writeln!(
-                    fw_hors, "{}\tarray\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t-\t1\t-1",
-                    result.header,
-                    result.n_monomers,
-                    result.array_len,
-                    result.method,
-                    mean_ed_tmpl_str,
-                    mean_ed_prev_str,
-                    mean_ed_next_str,
+                    mono.piece_type,
+                    i,
+                    mono.sequence.len(),
+                    mono.source,
+                    ed_tmpl_str,
+                    ed_prev_str,
+                    ed_next_str,
                     result.period,
-                    autocorr_str,
-                    result.n_monomers,
-                    ed_per_bp_str,
-                    result.cv,
+                    mono_ed_tmpl_per_bp_str,
+                    mono_ed_per_bp_str,
+                    size_dev,
                     cut_seq,
                     orientation,
-                ).unwrap();
+                    mono.sequence
+                )
+                .unwrap();
+            }
+        }
 
-                // Write consensus row
-                if !result.consensus_seq.is_empty() {
-                    let conserved = result.quality_str.chars().filter(|c| *c >= '8').count();
-                    let variable = result.quality_str.chars().filter(|c| *c < '8').count();
-                    let ambiguous = result.iupac_str.chars()
-                        .filter(|c| !matches!(c, 'A' | 'C' | 'G' | 'T'))
-                        .count();
-                    writeln!(
-                        fw_hors, "{}\tconsensus\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t1\t-1",
-                        result.header,
-                        result.n_monomers,
-                        result.consensus_seq.len(),
-                        result.quality_str,
-                        conserved,
-                        variable,
-                        ambiguous,
-                        result.period,
-                        autocorr_str,
-                        result.n_monomers,
-                        ed_per_bp_str,
-                        result.cv,
-                        result.iupac_str,
-                        orientation,
-                        result.consensus_seq,
-                    ).unwrap();
+        if !result.recursive_result.intermediate_hors.is_empty() {
+            let mut sub_hor_order: Vec<usize> = (0..result.recursive_result.intermediate_hors.len()).collect();
+            sub_hor_order.sort_by_key(|&k| {
+                let ih = &result.recursive_result.intermediate_hors[k];
+                (ih.level, ih.idx_within_level)
+            });
+            for k in sub_hor_order {
+                let ih = &result.recursive_result.intermediate_hors[k];
+                writeln!(
+                    fw_hors,
+                    "{}\tsub_hor\t{}\t{}\t{}\tNA\tNA\tNA\t{}\t{:.4}\t{}\tNA\t0\t-\t{}\t{}\t{}\t{}",
+                    result.header,
+                    ih.idx_within_level,
+                    ih.length,
+                    ih.source,
+                    ih.period,
+                    ih.autocorr,
+                    ih.n_children,
+                    orientation,
+                    ih.sequence,
+                    ih.level,
+                    ih.parent_idx,
+                )
+                .unwrap();
+            }
+        }
+
+        let mean_ed_tmpl_str = result.mean_ed_tmpl.map(|v| format!("{:.1}", v)).unwrap_or_else(|| "NA".to_string());
+        let mean_ed_prev_str = result.mean_ed_prev.map(|v| format!("{:.1}", v)).unwrap_or_else(|| "NA".to_string());
+        let mean_ed_next_str = result.mean_ed_next.map(|v| format!("{:.1}", v)).unwrap_or_else(|| "NA".to_string());
+        let ed_per_bp_str = result.ed_per_bp.map(|v| format!("{:.4}", v)).unwrap_or_else(|| "NA".to_string());
+
+        writeln!(
+            fw_hors,
+            "{}\tarray\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t-\t1\t-1",
+            result.header,
+            result.n_monomers,
+            result.array_len,
+            result.method,
+            mean_ed_tmpl_str,
+            mean_ed_prev_str,
+            mean_ed_next_str,
+            result.period,
+            autocorr_str,
+            result.n_monomers,
+            ed_per_bp_str,
+            result.cv,
+            cut_seq,
+            orientation,
+        )
+        .unwrap();
+
+        if !result.consensus_seq.is_empty() {
+            let conserved = result.quality_str.chars().filter(|c| *c >= '8').count();
+            let variable = result.quality_str.chars().filter(|c| *c < '8').count();
+            let ambiguous = result
+                .iupac_str
+                .chars()
+                .filter(|c| !matches!(c, 'A' | 'C' | 'G' | 'T'))
+                .count();
+            writeln!(
+                fw_hors,
+                "{}\tconsensus\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t1\t-1",
+                result.header,
+                result.n_monomers,
+                result.consensus_seq.len(),
+                result.quality_str,
+                conserved,
+                variable,
+                ambiguous,
+                result.period,
+                autocorr_str,
+                result.n_monomers,
+                ed_per_bp_str,
+                result.cv,
+                result.iupac_str,
+                orientation,
+                result.consensus_seq,
+            )
+            .unwrap();
+        }
+
+        // Write pred_array line for monomers file (submonomer-level statistics)
+        let rec = &result.recursive_result;
+        if !rec.base_monomers.is_empty() {
+            let ed_per_bp_values: Vec<f64> = rec.base_monomers.iter().map(|m| m.ed_per_bp).collect();
+            let mean_ed_per_bp = if !ed_per_bp_values.is_empty() {
+                ed_per_bp_values.iter().sum::<f64>() / ed_per_bp_values.len() as f64
+            } else {
+                0.0
+            };
+
+            let cv_values: Vec<f64> = rec.base_monomers.iter().map(|m| m.cv).collect();
+            let mean_cv = if !cv_values.is_empty() {
+                cv_values.iter().sum::<f64>() / cv_values.len() as f64
+            } else {
+                0.0
+            };
+
+            writeln!(
+                fw_monomers,
+                "{}\tpred_array\t{}\t{}\trecursive\tNA\tNA\tNA\t{}\t{:.4}\t{}\t{:.4}\t{:.4}\t-\t{}\t-\t-\t-",
+                result.header,
+                rec.n_expected,
+                result.array_len,
+                rec.median_period,
+                rec.mean_autocorr,
+                rec.n_expected,
+                mean_ed_per_bp,
+                mean_cv,
+                orientation,
+            )
+            .unwrap();
+        }
+
+        for base_mono in &rec.base_monomers {
+            let ed_tmpl_str = base_mono.ed_tmpl.map(|v| v.to_string()).unwrap_or_else(|| "NA".to_string());
+            let ed_prev_str = base_mono.ed_prev.map(|v| v.to_string()).unwrap_or_else(|| "NA".to_string());
+            let ed_next_str = base_mono.ed_next.map(|v| v.to_string()).unwrap_or_else(|| "NA".to_string());
+
+            let mono_type = if rec.base_monomers.len() == 1 && base_mono.source == "base" {
+                "monomer"
+            } else {
+                "base_monomer"
+            };
+
+            let ed_per_bp_str = if base_mono.ed_tmpl.is_some() {
+                format!("{:.4}", base_mono.ed_per_bp)
+            } else {
+                "NA".to_string()
+            };
+
+            writeln!(
+                fw_monomers,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t1\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}",
+                result.header,
+                mono_type,
+                base_mono.global_idx,
+                base_mono.sequence.len(),
+                base_mono.source,
+                ed_tmpl_str,
+                ed_prev_str,
+                ed_next_str,
+                base_mono.period,
+                base_mono.autocorr,
+                ed_per_bp_str,
+                base_mono.cv,
+                cut_seq,
+                orientation,
+                base_mono.deepest_hor_idx,
+                base_mono.sequence,
+                base_mono.deepest_hor_level
+            )
+            .unwrap();
+        }
+
+        {
+            let mono_mean_ed_tmpl: Option<f64> = {
+                let values: Vec<f64> = rec.base_monomers.iter().filter_map(|m| m.ed_tmpl.map(|v| v as f64)).collect();
+                if !values.is_empty() {
+                    Some(values.iter().sum::<f64>() / values.len() as f64)
+                } else {
+                    None
                 }
-
-                // Emit intermediate (level >= 2) HOR rows from recursive decomposition.
-                // Same column layout as the rows above, with type=`sub_hor`.
-                for ih in &result.recursive_result.intermediate_hors {
-                    writeln!(
-                        fw_hors,
-                        "{}\tsub_hor\t{}\t{}\t{}\tNA\tNA\tNA\t{}\t{:.4}\t{}\tNA\t0\t-\t{}\t{}\t{}\t{}",
-                        result.header,
-                        ih.idx_within_level,
-                        ih.length,
-                        ih.source,
-                        ih.period,
-                        ih.autocorr,
-                        ih.n_children,
-                        orientation,
-                        ih.sequence,
-                        ih.level,
-                        ih.parent_idx,
-                    ).unwrap();
+            };
+            let mono_mean_ed_prev: Option<f64> = {
+                let values: Vec<f64> = rec.base_monomers.iter().filter_map(|m| m.ed_prev.map(|v| v as f64)).collect();
+                if !values.is_empty() {
+                    Some(values.iter().sum::<f64>() / values.len() as f64)
+                } else {
+                    None
                 }
-
-                // Write pred_array line for monomers file (submonomer-level statistics)
-                let rec = &result.recursive_result;
-                if !rec.base_monomers.is_empty() {
-                    // Compute mean ed_per_bp and cv for submonomers
-                    let ed_per_bp_values: Vec<f64> = rec.base_monomers.iter()
-                        .map(|m| m.ed_per_bp)
-                        .collect();
-                    let mean_ed_per_bp = if !ed_per_bp_values.is_empty() {
-                        ed_per_bp_values.iter().sum::<f64>() / ed_per_bp_values.len() as f64
-                    } else { 0.0 };
-
-                    let cv_values: Vec<f64> = rec.base_monomers.iter()
-                        .map(|m| m.cv)
-                        .collect();
-                    let mean_cv = if !cv_values.is_empty() {
-                        cv_values.iter().sum::<f64>() / cv_values.len() as f64
-                    } else { 0.0 };
-
-                    writeln!(
-                        fw_monomers, "{}\tpred_array\t{}\t{}\trecursive\tNA\tNA\tNA\t{}\t{:.4}\t{}\t{:.4}\t{:.4}\t-\t{}\t-\t-\t-",
-                        result.header,
-                        rec.n_expected,
-                        result.array_len,
-                        rec.median_period,
-                        rec.mean_autocorr,
-                        rec.n_expected,
-                        mean_ed_per_bp,
-                        mean_cv,
-                        orientation,
-                    ).unwrap();
+            };
+            let mono_cv: f64 = {
+                let values: Vec<f64> = rec.base_monomers.iter().map(|m| m.cv).collect();
+                if !values.is_empty() {
+                    values.iter().sum::<f64>() / values.len() as f64
+                } else {
+                    0.0
                 }
+            };
 
-                // Write base-level monomers from recursive HOR decomposition (unified format)
-                for base_mono in &rec.base_monomers {
-                    let ed_tmpl_str = base_mono.ed_tmpl.map(|v| v.to_string()).unwrap_or_else(|| "NA".to_string());
-                    let ed_prev_str = base_mono.ed_prev.map(|v| v.to_string()).unwrap_or_else(|| "NA".to_string());
-                    let ed_next_str = base_mono.ed_next.map(|v| v.to_string()).unwrap_or_else(|| "NA".to_string());
+            let hor_mean_ed_tmpl_str = result.mean_ed_tmpl.map(|v| format!("{:.2}", v)).unwrap_or_else(|| "NA".to_string());
+            let hor_mean_ed_prev_str = result.mean_ed_prev.map(|v| format!("{:.2}", v)).unwrap_or_else(|| "NA".to_string());
+            let mono_mean_ed_tmpl_str = mono_mean_ed_tmpl.map(|v| format!("{:.2}", v)).unwrap_or_else(|| "NA".to_string());
+            let mono_mean_ed_prev_str = mono_mean_ed_prev.map(|v| format!("{:.2}", v)).unwrap_or_else(|| "NA".to_string());
 
-                    // Determine type: "base_monomer" if has parent, "monomer" if single (no further decomp)
-                    let mono_type = if rec.base_monomers.len() == 1 && base_mono.source == "base" {
-                        "monomer"
-                    } else {
-                        "base_monomer"
-                    };
+            let hor_consensus = if result.consensus_seq.is_empty() { "-".to_string() } else { result.consensus_seq.clone() };
+            let hor_iupac = if result.iupac_str.is_empty() { "-".to_string() } else { result.iupac_str.clone() };
+            let hor_quality = if result.quality_str.is_empty() { "-".to_string() } else { result.quality_str.clone() };
+            let mono_consensus = if rec.consensus_seq.is_empty() { "-".to_string() } else { rec.consensus_seq.clone() };
+            let mono_iupac = if rec.iupac_str.is_empty() { "-".to_string() } else { rec.iupac_str.clone() };
+            let mono_quality = if rec.quality_str.is_empty() { "-".to_string() } else { rec.quality_str.clone() };
 
-                    let ed_per_bp_str = if base_mono.ed_tmpl.is_some() {
-                        format!("{:.4}", base_mono.ed_per_bp)
-                    } else {
-                        "NA".to_string()
-                    };
+            let status = if result.period >= result.array_len { "no_period" } else { "ok" };
+            let template_score_str = result.template_score.map(|v| format!("{:.4}", v)).unwrap_or_else(|| "-".to_string());
+            *phase_counts.entry(result.phase_source.clone()).or_insert(0) += 1;
+            *expert_counts.entry(result.phase_expert.clone()).or_insert(0) += 1;
 
-                    writeln!(
-                        fw_monomers, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t1\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}",
-                        result.header,
-                        mono_type,
-                        base_mono.global_idx,
-                        base_mono.sequence.len(),
-                        base_mono.source,
-                        ed_tmpl_str,
-                        ed_prev_str,
-                        ed_next_str,
-                        base_mono.period,
-                        base_mono.autocorr,
-                        ed_per_bp_str,
-                        base_mono.cv,
-                        cut_seq,
-                        orientation,
-                        base_mono.deepest_hor_idx,
-                        base_mono.sequence,
-                        base_mono.deepest_hor_level
-                    ).unwrap();
+            writeln!(
+                fw_summary,
+                "{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                result.header,
+                result.array_len,
+                orientation,
+                result.method,
+                result.period,
+                result.autocorr_value.unwrap_or(0.0),
+                result.n_monomers,
+                hor_mean_ed_tmpl_str,
+                hor_mean_ed_prev_str,
+                result.cv,
+                hor_consensus,
+                hor_iupac,
+                hor_quality,
+                rec.median_period,
+                rec.mean_autocorr,
+                rec.n_expected,
+                mono_mean_ed_tmpl_str,
+                mono_mean_ed_prev_str,
+                mono_cv,
+                mono_consensus,
+                mono_iupac,
+                mono_quality,
+                cut_seq,
+                rec.period_classes,
+                status,
+                result.family_id,
+                result.phase_source,
+                template_score_str,
+                result.phase_expert,
+                result.homogeneity.map(|v| format!("{:.4}", v)).unwrap_or_else(|| "-".to_string()),
+                result.structure,
+            )
+            .unwrap();
+        }
+
+        let mut header_info = format!(
+            "{} cut={} orientation={} n_monomers={} period={} method={}",
+            result.header, cut_seq, orientation, result.n_monomers, result.period, result.method
+        );
+        if templates_active {
+            header_info.push_str(&format!(
+                " family={} phase={} expert={}",
+                result.family_id, result.phase_source, result.phase_expert
+            ));
+            if result.structure != "-" {
+                header_info.push_str(&format!(" structure={}", result.structure));
+            }
+        }
+        writeln!(fw, ">{}", header_info).unwrap();
+        let seqs: Vec<&str> = result.monomers.iter().map(|m| m.sequence.as_str()).collect();
+        writeln!(fw, "{}", seqs.join(" ")).unwrap();
+
+        writeln!(fw_lengths, ">{}", header_info).unwrap();
+        let lengths: Vec<String> = result.monomers.iter().map(|m| m.sequence.len().to_string()).collect();
+        writeln!(fw_lengths, "{}", lengths.join(" ")).unwrap();
+
+        if collect_stats {
+            let mut array_lengths: Vec<usize> = Vec::new();
+            let mut array_eds: Vec<usize> = Vec::new();
+            for mono in &result.monomers {
+                if mono.piece_type == "monomer" {
+                    array_lengths.push(mono.sequence.len());
+                    if let Some(ed) = mono.ed_prev {
+                        array_eds.push(ed);
+                    }
                 }
+            }
 
-                // Write summary line (one row per array with HOR and monomer statistics + consensus)
-                {
-                    // Compute monomer-level statistics
-                    let mono_mean_ed_tmpl: Option<f64> = {
-                        let values: Vec<f64> = rec.base_monomers.iter()
-                            .filter_map(|m| m.ed_tmpl.map(|v| v as f64))
-                            .collect();
-                        if !values.is_empty() { Some(values.iter().sum::<f64>() / values.len() as f64) } else { None }
-                    };
-                    let mono_mean_ed_prev: Option<f64> = {
-                        let values: Vec<f64> = rec.base_monomers.iter()
-                            .filter_map(|m| m.ed_prev.map(|v| v as f64))
-                            .collect();
-                        if !values.is_empty() { Some(values.iter().sum::<f64>() / values.len() as f64) } else { None }
-                    };
-                    let mono_cv: f64 = {
-                        let values: Vec<f64> = rec.base_monomers.iter().map(|m| m.cv).collect();
-                        if !values.is_empty() { values.iter().sum::<f64>() / values.len() as f64 } else { 0.0 }
-                    };
+            if !array_lengths.is_empty() {
+                all_stats.push((
+                    rank,
+                    ArrayStats {
+                        id: result.header.clone(),
+                        n_monomers: array_lengths.len(),
+                        lengths: array_lengths,
+                        eds: array_eds,
+                    },
+                ));
+            }
+        }
+    };
 
-                    let hor_mean_ed_tmpl_str = result.mean_ed_tmpl.map(|v| format!("{:.2}", v)).unwrap_or_else(|| "NA".to_string());
-                    let hor_mean_ed_prev_str = result.mean_ed_prev.map(|v| format!("{:.2}", v)).unwrap_or_else(|| "NA".to_string());
-                    let mono_mean_ed_tmpl_str = mono_mean_ed_tmpl.map(|v| format!("{:.2}", v)).unwrap_or_else(|| "NA".to_string());
-                    let mono_mean_ed_prev_str = mono_mean_ed_prev.map(|v| format!("{:.2}", v)).unwrap_or_else(|| "NA".to_string());
-
-                    // Use "-" for empty consensus
-                    let hor_consensus = if result.consensus_seq.is_empty() { "-".to_string() } else { result.consensus_seq.clone() };
-                    let hor_iupac = if result.iupac_str.is_empty() { "-".to_string() } else { result.iupac_str.clone() };
-                    let hor_quality = if result.quality_str.is_empty() { "-".to_string() } else { result.quality_str.clone() };
-                    let mono_consensus = if rec.consensus_seq.is_empty() { "-".to_string() } else { rec.consensus_seq.clone() };
-                    let mono_iupac = if rec.iupac_str.is_empty() { "-".to_string() } else { rec.iupac_str.clone() };
-                    let mono_quality = if rec.quality_str.is_empty() { "-".to_string() } else { rec.quality_str.clone() };
-
-                    // Explicit no_period status: when no sub-array period is found the pipeline
-                    // degenerates and reports period == array length (the whole array as one
-                    // "monomer"). Surfacing it as a status lets downstream distinguish a real
-                    // decomposition from "couldn't find a period" instead of counting the latter
-                    // as coverage (paper review #6; avoids a silent fallback).
-                    let status = if result.period >= result.array_len { "no_period" } else { "ok" };
-                    let template_score_str = result.template_score
-                        .map(|v| format!("{:.4}", v))
-                        .unwrap_or_else(|| "-".to_string());
-                    *phase_counts.entry(result.phase_source.clone()).or_insert(0) += 1;
-                    *expert_counts.entry(result.phase_expert.clone()).or_insert(0) += 1;
-
-                    writeln!(
-                        fw_summary, "{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                        result.header,
-                        result.array_len,
-                        orientation,
-                        result.method,
-                        result.period,
-                        result.autocorr_value.unwrap_or(0.0),
-                        result.n_monomers,
-                        hor_mean_ed_tmpl_str,
-                        hor_mean_ed_prev_str,
-                        result.cv,
-                        hor_consensus,
-                        hor_iupac,
-                        hor_quality,
-                        rec.median_period,
-                        rec.mean_autocorr,
-                        rec.n_expected,
-                        mono_mean_ed_tmpl_str,
-                        mono_mean_ed_prev_str,
-                        mono_cv,
-                        mono_consensus,
-                        mono_iupac,
-                        mono_quality,
-                        cut_seq,
-                        rec.period_classes,
-                        status,
-                        result.family_id,
-                        result.phase_source,
-                        template_score_str,
-                        result.phase_expert,
-                        result.homogeneity.map(|v| format!("{:.4}", v)).unwrap_or_else(|| "-".to_string()),
-                        result.structure,
-                    ).unwrap();
-                }
-
-                // Write FASTA
-                let mut header_info = format!(
-                    "{} cut={} orientation={} n_monomers={} period={} method={}",
-                    result.header, cut_seq, orientation, result.n_monomers, result.period, result.method
+    loop {
+        match rx.recv() {
+            Ok(Some((rank, result))) => {
+                fw.clear();
+                fw_hors.clear();
+                fw_monomers.clear();
+                fw_lengths.clear();
+                fw_summary.clear();
+                format_one(
+                    rank,
+                    result,
+                    &mut fw,
+                    &mut fw_hors,
+                    &mut fw_monomers,
+                    &mut fw_lengths,
+                    &mut fw_summary,
                 );
-                if templates_active {
-                    header_info.push_str(&format!(" family={} phase={} expert={}", result.family_id, result.phase_source, result.phase_expert));
-                    if result.structure != "-" {
-                        header_info.push_str(&format!(" structure={}", result.structure));
+                let mut rec_spans = [(0u64, 0u64); 5];
+                for (si, buf) in [&fw, &fw_hors, &fw_monomers, &fw_lengths, &fw_summary]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let len = buf.len() as u64;
+                    if len > 0 {
+                        spool_w.write_all(buf).expect("Failed to write spool chunk");
                     }
+                    rec_spans[si] = (spool_pos, len);
+                    spool_pos += len;
                 }
-                writeln!(fw, ">{}", header_info).unwrap();
-                let seqs: Vec<&str> = result.monomers.iter().map(|m| m.sequence.as_str()).collect();
-                writeln!(fw, "{}", seqs.join(" ")).unwrap();
-
-                // Write lengths
-                writeln!(fw_lengths, ">{}", header_info).unwrap();
-                let lengths: Vec<String> = result.monomers.iter().map(|m| m.sequence.len().to_string()).collect();
-                writeln!(fw_lengths, "{}", lengths.join(" ")).unwrap();
-
-                // Collect stats for this array (only if requested)
-                if collect_stats {
-                    let mut array_lengths: Vec<usize> = Vec::new();
-                    let mut array_eds: Vec<usize> = Vec::new();
-                    for mono in &result.monomers {
-                        if mono.piece_type == "monomer" {
-                            array_lengths.push(mono.sequence.len());
-                            if let Some(ed) = mono.ed_prev {
-                                array_eds.push(ed);
-                            }
-                        }
-                    }
-
-                    if !array_lengths.is_empty() {
-                        all_stats.push(ArrayStats {
-                            id: result.header.clone(),
-                            n_monomers: array_lengths.len(),
-                            lengths: array_lengths,
-                            eds: array_eds,
-                        });
-                    }
+                if spans.len() <= rank {
+                    spans.resize(rank + 1, None);
                 }
+                spans[rank] = Some(rec_spans);
             }
             Ok(None) => {
                 finished_workers += 1;
@@ -2284,12 +2495,48 @@ fn writer_thread(
         }
     }
 
-    // Flush all writers before sorting
     drop(fw);
     drop(fw_hors);
     drop(fw_monomers);
     drop(fw_lengths);
     drop(fw_summary);
+    drop(spool_w);
+
+    // Reassemble all 5 output files sequentially in `natural_cmp` rank order
+    {
+        let mut spool_r = File::open(&spool_path).expect("Failed to reopen spool file");
+        let mut copy_buf = vec![0u8; 65536];
+        let copy_span = |r: &mut File, w: &mut BufWriter<File>, off: u64, len: u64, buf: &mut [u8]| {
+            if len == 0 {
+                return;
+            }
+            r.seek(SeekFrom::Start(off)).expect("Failed to seek spool file");
+            let mut rem = len as usize;
+            while rem > 0 {
+                let take = rem.min(buf.len());
+                r.read_exact(&mut buf[..take]).expect("Failed to read spool chunk");
+                w.write_all(&buf[..take]).expect("Failed to write output chunk");
+                rem -= take;
+            }
+        };
+        for sp_opt in &spans {
+            if let Some(sp) = sp_opt {
+                copy_span(&mut spool_r, &mut out_fasta, sp[0].0, sp[0].1, &mut copy_buf);
+                copy_span(&mut spool_r, &mut out_hors, sp[1].0, sp[1].1, &mut copy_buf);
+                copy_span(&mut spool_r, &mut out_monomers, sp[2].0, sp[2].1, &mut copy_buf);
+                copy_span(&mut spool_r, &mut out_lengths, sp[3].0, sp[3].1, &mut copy_buf);
+                copy_span(&mut spool_r, &mut out_summary, sp[4].0, sp[4].1, &mut copy_buf);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&spool_path);
+
+    // Flush all writers
+    drop(out_fasta);
+    drop(out_hors);
+    drop(out_monomers);
+    drop(out_lengths);
+    drop(out_summary);
 
     let total = total_count.load(Ordering::SeqCst);
     // Clear the progress line and print final decomposition summary
@@ -2320,13 +2567,14 @@ fn writer_thread(
         }
     }
 
-    // Sort all TSV files by genomic position
-    log_info!("Sorting output by genomic position...");
-    sort_hors_tsv(&hors_file);                   // Level-aware: pred_array -> monomer -> sub_hor(L=2,3,...) -> array -> consensus
-    sort_tsv_with_type_priority(&monomers_file); // With type order: pred_array -> base_monomer
-    sort_tsv_file(&summary_file);                // Simple sort by array_id (one row per array)
-    sort_paired_lines_file(&output_file);        // .decomposed.fasta — sort by FASTA header
-    sort_paired_lines_file(&lengths_file);       // .lengths — sort by header
+    if needs_disk_sort {
+        log_info!("Sorting output by genomic position...");
+        sort_hors_tsv(&hors_file);
+        sort_tsv_with_type_priority(&monomers_file);
+        sort_tsv_file(&summary_file);
+        sort_paired_lines_file(&output_file);
+        sort_paired_lines_file(&lengths_file);
+    }
 
     log_info!("Output: {}.decomposed.fasta", output_prefix);
     log_info!("Output: {}.hors.tsv", output_prefix);
@@ -2337,8 +2585,9 @@ fn writer_thread(
     // Output statistics if requested
     if collect_stats && !all_stats.is_empty() {
         log_info!("Statistics:");
+        all_stats.sort_by_key(|(r, _)| *r);
 
-        let mut stats_with_rcv: Vec<(String, usize, usize, f64, f64)> = all_stats.iter().map(|s| {
+        let mut stats_with_rcv: Vec<(String, usize, usize, f64, f64)> = all_stats.iter().map(|(_, s)| {
             let rcv = robust_cv(&s.lengths);
             let median_len = {
                 let mut sorted = s.lengths.clone();
@@ -2494,8 +2743,8 @@ fn main() {
     });
 
     // Channels with bounded capacity (controls memory)
-    let (input_tx, input_rx) = mpsc::sync_channel::<Option<InputRecord>>(num_workers * 2);
-    let (output_tx, output_rx) = mpsc::sync_channel::<Option<OutputRecord>>(num_workers * 2);
+    let (input_tx, input_rx) = mpsc::sync_channel::<Option<(usize, InputRecord)>>(num_workers * 2);
+    let (output_tx, output_rx) = mpsc::sync_channel::<Option<(usize, OutputRecord)>>(num_workers * 2);
 
     let total_count = Arc::new(AtomicUsize::new(0));
     let total_bp_count = Arc::new(AtomicU64::new(0));
@@ -2528,6 +2777,10 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Pre-index FASTA records once for LPT (Longest-Processing-Time-First) worker
+    // scheduling and canonical `natural_cmp` spool reassembly.
+    let (lpt_entries, needs_disk_sort) = scan_fasta_lpt_order(&args.input);
+
     // Pass-1 decompositions by record index (phase sync only).
     let mut own_cache: Arc<Vec<Option<OwnDecomp>>> = Arc::new(Vec::new());
     let phase_config: Option<Arc<PhaseConfig>> = if let Some(path) = &args.templates {
@@ -2544,7 +2797,7 @@ fn main() {
     } else if !args.no_phase_sync {
         log_info!("Phase sync pass 1: one template unit per array (turn off with --no-phase-sync)...");
         let (cands, msa_cands, cache, n_arrays) = collect_template_candidates(
-            &args.input, num_workers, &predefined_cuts, depth, &method, max_period, &autocorr_params, phase_model,
+            &args.input, lpt_entries.clone(), num_workers, &predefined_cuts, depth, &method, max_period, &autocorr_params, phase_model,
             args.phase_min_period, args.router_homogeneity, args.family_variants,
         );
         let n_units = cands.len() + msa_cands.len();
@@ -2599,13 +2852,20 @@ fn main() {
     };
     let templates_active = phase_config.is_some();
 
-    // Spawn reader thread
+    // Spawn LPT reader thread
     let reader_total = Arc::clone(&total_count);
     let reader_bp = Arc::clone(&total_bp_count);
     let input_path = args.input.clone();
     log_info!("Reading input...");
     let reader_handle = thread::spawn(move || {
-        reader_thread(input_path, input_tx, num_workers, reader_total, reader_bp);
+        reader_thread_lpt(
+            input_path,
+            lpt_entries,
+            input_tx,
+            num_workers,
+            reader_total,
+            reader_bp,
+        );
     });
 
     // Spawn worker threads
@@ -2629,7 +2889,7 @@ fn main() {
                 };
 
                 match record {
-                    Ok(Some(input)) => {
+                    Ok(Some((rank, input))) => {
                         let result = process_array(
                             &input.id,
                             &input.sequence,
@@ -2643,7 +2903,7 @@ fn main() {
                             worker_cache.get(input.index).and_then(|c| c.as_ref()),
                             false,
                         );
-                        tx.send(Some(result)).expect("Failed to send result");
+                        tx.send(Some((rank, result))).expect("Failed to send result");
                     }
                     Ok(None) | Err(_) => {
                         tx.send(None).expect("Failed to send termination");
@@ -2663,7 +2923,16 @@ fn main() {
     let collect_stats = args.stats;
     let top_outliers = args.top_outliers;
     let writer_handle = thread::spawn(move || {
-        writer_thread(output_rx, output_prefix, writer_total, num_workers, collect_stats, top_outliers, templates_active);
+        writer_thread(
+            output_rx,
+            output_prefix,
+            writer_total,
+            num_workers,
+            collect_stats,
+            top_outliers,
+            templates_active,
+            needs_disk_sort,
+        );
     });
 
     // Wait for completion

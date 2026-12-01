@@ -59,16 +59,6 @@ fn encode(b: u8) -> Option<u32> {
     }
 }
 
-#[inline]
-fn revcomp_kmer_u32(mut code: u32, k: usize) -> u32 {
-    let mut rc = 0u32;
-    for _ in 0..k {
-        rc = (rc << 2) | ((code & 3) ^ 3);
-        code >>= 2;
-    }
-    rc
-}
-
 /// Call `f(start, code)` for every k-mer of `seq` made only of A/C/G/T.
 fn for_each_kmer<F: FnMut(usize, u32)>(seq: &[u8], k: usize, mut f: F) {
     if seq.len() < k {
@@ -94,6 +84,44 @@ fn for_each_kmer<F: FnMut(usize, u32)>(seq: &[u8], k: usize, mut f: F) {
     }
 }
 
+/// Call `f(start, fwd_code, rc_code)` for every pure-ACGT `k`-mer of `seq`,
+/// maintaining both strand codes in O(1) rolling shifts without allocating
+/// `revcomp(seq)` or looping `k` times per position.
+#[inline]
+fn for_each_kmer_pair<F: FnMut(usize, u32, u32)>(seq: &[u8], k: usize, mut f: F) {
+    if seq.len() < k || k == 0 {
+        return;
+    }
+    let mask: u32 = if k >= 16 { u32::MAX } else { (1u32 << (2 * k)) - 1 };
+    let rc_shift = 2 * (k - 1);
+    let mut fwd = 0u32;
+    let mut rc = 0u32;
+    let mut valid = 0usize;
+    for (i, &b) in seq.iter().enumerate() {
+        match encode(b) {
+            Some(v) => {
+                fwd = ((fwd << 2) | v) & mask;
+                rc = (rc >> 2) | ((v ^ 3) << rc_shift);
+                valid += 1;
+                if valid >= k {
+                    f(i + 1 - k, fwd, rc);
+                }
+            }
+            None => {
+                fwd = 0;
+                rc = 0;
+                valid = 0;
+            }
+        }
+    }
+}
+
+#[inline]
+fn bloom_slot_mask(code: u32) -> (usize, u64) {
+    let h = code ^ (code >> 11);
+    (((h >> 6) as usize) & 63, 1u64 << (h & 63))
+}
+
 /// One family template. Position 0 of `seq` is the family cut point.
 #[derive(Debug, Clone)]
 pub struct PhaseTemplate {
@@ -108,6 +136,8 @@ pub struct PhaseTemplate {
     /// k-mer code -> template position, for k-mers that occur once on the
     /// circular template. Repeated k-mers are ambiguous for phase and dropped.
     kmer_pos: FxHashMap<u32, u32>,
+    /// 512-byte L1 filter rejecting >95% of non-template 11-mers before `FxHashMap` lookup.
+    bloom: [u64; 64],
 }
 
 impl PhaseTemplate {
@@ -158,13 +188,30 @@ impl PhaseTemplate {
             ));
         }
 
+        let mut bloom = [0u64; 64];
+        for &code in first.keys() {
+            let (slot, bit) = bloom_slot_mask(code);
+            bloom[slot] |= bit;
+        }
+
         Ok(Self {
             id: id.to_string(),
             seq: upper,
             description: description.to_string(),
             kmer_pos: first,
             variants: Vec::new(),
+            bloom,
         })
+    }
+
+    #[inline]
+    fn get_kmer_pos(&self, code: u32) -> Option<u32> {
+        let (slot, bit) = bloom_slot_mask(code);
+        if (self.bloom[slot] & bit) == 0 {
+            None
+        } else {
+            self.kmer_pos.get(&code).copied()
+        }
     }
 
     /// The template and its variants, for [`crate::periodic::wrap_align_mix`].
@@ -191,35 +238,45 @@ impl PhaseTemplate {
     /// array inverted relative to the template shows up as other-strand hits.
     pub fn strand_hits(&self, seq: &[u8]) -> (usize, usize) {
         let (mut fwd, mut rev) = (0usize, 0usize);
-        for_each_kmer(seq, TEMPLATE_K, |_, code| {
-            if self.kmer_pos.contains_key(&code) {
+        for_each_kmer_pair(seq, TEMPLATE_K, |_, code, rc| {
+            if self.get_kmer_pos(code).is_some() {
                 fwd += 1;
             }
-            let rc = revcomp_kmer_u32(code, TEMPLATE_K);
-            if self.kmer_pos.contains_key(&rc) {
+            if self.get_kmer_pos(rc).is_some() {
                 rev += 1;
             }
         });
         (fwd, rev)
     }
 
+    /// Fraction of valid 11-mers of `seq` found in `self` on the better strand
+    /// (matches single-template [`TemplateSet::assign`] without building an index).
+    pub fn best_strand_score(&self, seq: &[u8]) -> f64 {
+        let (mut fwd, mut rev, mut n) = (0usize, 0usize, 0usize);
+        for_each_kmer_pair(seq, TEMPLATE_K, |_, code, rc| {
+            n += 1;
+            if self.get_kmer_pos(code).is_some() {
+                fwd += 1;
+            }
+            if self.get_kmer_pos(rc).is_some() {
+                rev += 1;
+            }
+        });
+        if n == 0 {
+            0.0
+        } else {
+            fwd.max(rev) as f64 / n as f64
+        }
+    }
+
     /// Positions in `seq` (oriented to the template strand) that correspond to
     /// template position 0, sorted. Values are in `0..=seq.len()`.
-    ///
-    /// Every k-mer of `seq` found in the template at position `t` votes for
-    /// the nearest cut: `i - t` when it sits in the first half of the
-    /// template, `i + L - t` otherwise. Votes are summed over +/-2 bp and
-    /// peaks are taken strongest first. A peak is kept if it is at least L/2
-    /// from every kept peak and either one template length (+/-15%) from a
-    /// kept peak within 1.5 L, or, with no kept peak that close, at least a
-    /// quarter of the median peak height (it starts a new stretch: the
-    /// lattice phase is local, an indel shifts it).
     pub fn phase_cuts(&self, seq: &[u8]) -> Vec<usize> {
         let n = seq.len();
         let l = self.len();
         let mut votes = vec![0u32; n + 1];
         for_each_kmer(seq, TEMPLATE_K, |i, code| {
-            if let Some(&t) = self.kmer_pos.get(&code) {
+            if let Some(t) = self.get_kmer_pos(code) {
                 let t = t as usize;
                 if t <= l / 2 {
                     if i >= t {
@@ -239,15 +296,6 @@ impl PhaseTemplate {
     /// Two-strand dihedral extension of [`Self::phase_cuts`]: places cuts at
     /// template position 0 across both forward-strand and reverse-complement
     /// monomers on one shared coordinate lattice.
-    ///
-    /// On a reverse-complement monomer `seq[a..a+L] == revcomp(template)`, a
-    /// template k-mer at offset `t` appears reverse-complemented at
-    /// `i = a + L - t - K`, so `t <= L/2` votes for the right cut `i + t + K`
-    /// (`= a + L`) and `t > L/2` votes for the left cut `i + t + K - L`
-    /// (`= a`). At any strand-switch junction both strands reinforce the same
-    /// boundary `a`. When no monomer-length window has dominant reverse-strand
-    /// support, this returns the exact single-strand [`Self::phase_cuts`]
-    /// result without perturbation from internal hairpins.
     pub fn phase_cuts_two_strands(&self, seq: &[u8]) -> Vec<usize> {
         let n = seq.len();
         let l = self.len();
@@ -259,8 +307,8 @@ impl PhaseTemplate {
         let mut hit_fwd_pref = vec![0u32; n + 1];
         let mut hit_rev_pref = vec![0u32; n + 1];
 
-        for_each_kmer(seq, TEMPLATE_K, |i, code| {
-            if let Some(&t) = self.kmer_pos.get(&code) {
+        for_each_kmer_pair(seq, TEMPLATE_K, |i, code, rc| {
+            if let Some(t) = self.get_kmer_pos(code) {
                 hit_fwd_pref[i + 1] += 1;
                 let t = t as usize;
                 if t <= l / 2 {
@@ -274,8 +322,7 @@ impl PhaseTemplate {
                     }
                 }
             }
-            let rc = revcomp_kmer_u32(code, TEMPLATE_K);
-            if let Some(&t) = self.kmer_pos.get(&rc) {
+            if let Some(t) = self.get_kmer_pos(rc) {
                 hit_rev_pref[i + 1] += 1;
                 let t = t as usize;
                 let end_proj = i + t + TEMPLATE_K;
@@ -427,6 +474,9 @@ pub struct TemplateSet {
     pub templates: Vec<PhaseTemplate>,
     /// k-mer code -> templates that contain it once.
     index: FxHashMap<u32, Vec<u32>>,
+    /// Exact 512-KB bitset over all `4^11` 11-mer codes present in `index`,
+    /// rejecting >99.5% of array 11-mers in one L2 bit-test without hashing.
+    present_bits: Vec<u64>,
 }
 
 impl TemplateSet {
@@ -478,8 +528,12 @@ impl TemplateSet {
         if self.templates.iter().any(|x| x.id == t.id) {
             return Err(format!("duplicate template id '{}'", t.id));
         }
+        if self.present_bits.is_empty() {
+            self.present_bits = vec![0u64; 1 << (2 * TEMPLATE_K - 6)];
+        }
         let idx = self.templates.len() as u32;
         for &code in t.kmer_pos.keys() {
+            self.present_bits[(code >> 6) as usize] |= 1u64 << (code & 63);
             self.index.entry(code).or_default().push(idx);
         }
         self.templates.push(t);
@@ -494,6 +548,36 @@ impl TemplateSet {
         self.templates.is_empty()
     }
 
+    #[inline]
+    fn count_both_strands(&self, seq: &[u8]) -> (Vec<u32>, Vec<u32>, usize) {
+        let t = self.templates.len();
+        let mut fwd = vec![0u32; t];
+        let mut rev = vec![0u32; t];
+        let mut n = 0usize;
+        let bits = self.present_bits.as_slice();
+        if bits.is_empty() {
+            return (fwd, rev, 0);
+        }
+        for_each_kmer_pair(seq, TEMPLATE_K, |_, code, rc| {
+            n += 1;
+            if ((bits[(code >> 6) as usize] >> (code & 63)) & 1) != 0 {
+                if let Some(list) = self.index.get(&code) {
+                    for &ti in list {
+                        fwd[ti as usize] += 1;
+                    }
+                }
+            }
+            if ((bits[(rc >> 6) as usize] >> (rc & 63)) & 1) != 0 {
+                if let Some(list) = self.index.get(&rc) {
+                    for &ti in list {
+                        rev[ti as usize] += 1;
+                    }
+                }
+            }
+        });
+        (fwd, rev, n)
+    }
+
     /// Best (template, strand) for `seq` by shared k-mer fraction. Ties go to
     /// the lower template index, then to the forward strand. `None` when no
     /// k-mer is shared with any template.
@@ -506,22 +590,11 @@ impl TemplateSet {
     /// shortlist templates before aligning.
     pub fn ranked_where<F: Fn(&PhaseTemplate) -> bool>(&self, seq: &str, keep: F) -> Vec<TemplateMatch> {
         let t = self.templates.len();
-        let count = |s: &[u8]| -> (Vec<u32>, usize) {
-            let mut hits = vec![0u32; t];
-            let mut n = 0usize;
-            for_each_kmer(s, TEMPLATE_K, |_, code| {
-                n += 1;
-                if let Some(list) = self.index.get(&code) {
-                    for &ti in list {
-                        hits[ti as usize] += 1;
-                    }
-                }
-            });
-            (hits, n)
-        };
-        let (fwd, n1) = count(seq.as_bytes());
-        let (rev, n2) = count(get_revcomp(seq).as_bytes());
-        let n = n1.max(n2).max(1) as f64;
+        if t == 0 {
+            return Vec::new();
+        }
+        let (fwd, rev, n_raw) = self.count_both_strands(seq.as_bytes());
+        let n = n_raw.max(1) as f64;
         let mut out: Vec<TemplateMatch> = (0..t)
             .filter(|&i| keep(&self.templates[i]))
             .filter_map(|i| {
@@ -539,23 +612,7 @@ impl TemplateSet {
         if t == 0 {
             return None;
         }
-        let count = |s: &[u8]| -> (Vec<u32>, usize) {
-            let mut hits = vec![0u32; t];
-            let mut n = 0usize;
-            for_each_kmer(s, TEMPLATE_K, |_, code| {
-                n += 1;
-                if let Some(list) = self.index.get(&code) {
-                    for &ti in list {
-                        hits[ti as usize] += 1;
-                    }
-                }
-            });
-            (hits, n)
-        };
-        let (fwd, n_fwd) = count(seq.as_bytes());
-        let rc = get_revcomp(seq);
-        let (rev, n_rev) = count(rc.as_bytes());
-        let n = n_fwd.max(n_rev);
+        let (fwd, rev, n) = self.count_both_strands(seq.as_bytes());
         if n == 0 {
             return None;
         }

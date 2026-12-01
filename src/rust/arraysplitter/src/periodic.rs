@@ -197,111 +197,114 @@ pub fn wrap_align_model(seq: &[u8], cycles: &[Cycle], costs: &Costs) -> Option<W
     }
     let last = |ci: usize| base[ci] + cycles[ci].seq.len() - 2; // boundary L_c - 1
     let inf = u32::MAX / 4;
+    const TB_STRIP: usize = 256;
+    let n_strips = (n + TB_STRIP - 1) / TB_STRIP;
+    let mut checkpoints: Vec<(Vec<u32>, u32)> = Vec::with_capacity(n_strips);
+
     let mut prev = vec![0u32; s_total];
     let mut cur = vec![inf; s_total];
-    let mut tb = vec![FROM_SPACER; (n + 1) * s_total];
-    // Boundary node g at row i: the cycle entering it (DIAG/LEFT) or the
-    // node it switched from (SWITCH).
-    let mut zsrc = vec![0u16; (n + 1) * groups];
     let mut x_prev: u32 = 0;
     let mut x_from: Vec<u32> = vec![u32::MAX; n + 1];
     let cost = |a: u8, b: u8| if a == b { 0 } else { MISMATCH };
     let mut snapshot = vec![0u32; groups];
     let mut changed = vec![false; groups];
+
+    // Forward pass: cost-only sweep storing 256-row checkpoints (~22 KB each)
+    // instead of a dense (n + 1) * s_total (~200-340 MB) traceback matrix.
     for i in 1..=n {
-        let b = seq[i - 1];
-        let (mut sbest, mut vbest) = (0usize, prev[0]);
-        for (k, &v) in prev.iter().enumerate() {
-            if v < vbest {
-                vbest = v;
-                sbest = k;
-            }
+        if (i - 1) % TB_STRIP == 0 {
+            checkpoints.push((prev.clone(), x_prev));
         }
+        let b = seq[i - 1];
+        let vbest = prev.iter().copied().min().unwrap_or(0);
         let stay = x_prev + costs.spacer_base;
         let open = vbest + costs.spacer_open + costs.spacer_base;
         let x_cur = if stay <= open {
             x_from[i] = u32::MAX;
             stay
         } else {
+            let sbest = prev.iter().position(|&v| v == vbest).unwrap_or(0);
             x_from[i] = sbest as u32;
             open
         };
-        let row = i * s_total;
-        let zrow = i * groups;
-        // Boundary nodes, without same-row deletions yet.
         for g in 0..groups {
-            let mut best = (prev[g] + GAP, FROM_UP, 0u16);
+            let mut best = prev[g] + GAP;
             for (ci, c) in cycles.iter().enumerate() {
                 if c.group != g {
                     continue;
                 }
                 let d = prev[last(ci)] + cost(b, c.seq[c.seq.len() - 1]);
-                if d < best.0 || (d == best.0 && best.1 != FROM_DIAG) {
-                    best = (d, FROM_DIAG, ci as u16);
+                if d < best {
+                    best = d;
                 }
             }
-            if x_cur < best.0 {
-                best = (x_cur, FROM_SPACER, 0);
+            if x_cur < best {
+                best = x_cur;
             }
-            cur[g] = best.0;
-            tb[row + g] = best.1;
-            zsrc[zrow + g] = best.2;
+            cur[g] = best;
         }
-        let relax = |cur: &mut [u32], tb: &mut [u8], zsrc: &mut [u16], snapshot: &mut [u32], changed: &mut [bool]| {
+        if groups > 1 {
             snapshot.copy_from_slice(&cur[..groups]);
             for g in 0..groups {
                 for h in 0..groups {
                     if h != g && snapshot[h] + costs.group_switch < cur[g] {
                         cur[g] = snapshot[h] + costs.group_switch;
-                        tb[row + g] = FROM_SWITCH;
-                        zsrc[zrow + g] = h as u16;
-                        changed[g] = true;
                     }
                 }
             }
-        };
-        if groups > 1 {
-            relax(&mut cur, &mut tb, &mut zsrc, &mut snapshot, &mut changed);
         }
-        // Cycle states in order: deletions from the previous boundary of
-        // this row are taken as we go.
         for (ci, c) in cycles.iter().enumerate() {
-            for j in 1..c.seq.len() {
-                let k = base[ci] + j - 1;
-                let pred = if j == 1 { c.group } else { k - 1 };
-                let d = prev[pred] + cost(b, c.seq[j - 1]);
-                let u = prev[k] + GAP;
-                let (mut val, mut dir) = if d <= u && d <= x_cur {
-                    (d, FROM_DIAG)
-                } else if u <= x_cur {
-                    (u, FROM_UP)
-                } else {
-                    (x_cur, FROM_SPACER)
-                };
-                let l = cur[pred] + GAP;
-                if l < val {
-                    val = l;
-                    dir = FROM_LEFT;
+            let k0 = base[ci];
+            let cseq = c.seq;
+            // Peel j = 1 (pred = c.group) so j = 2..L has contiguous pred = k - 1.
+            {
+                let d = prev[c.group] + cost(b, cseq[0]);
+                let u = prev[k0] + GAP;
+                let l = cur[c.group] + GAP;
+                cur[k0] = d.min(u).min(x_cur).min(l);
+            }
+            if cseq.len() > 2 {
+                let mut prev_cur = cur[k0];
+                let tail_len = cseq.len() - 2;
+                let prev_diag = &prev[k0..k0 + tail_len];
+                let prev_up = &prev[k0 + 1..k0 + 1 + tail_len];
+                let cseq_tail = &cseq[1..1 + tail_len];
+                let cur_tail = &mut cur[k0 + 1..k0 + 1 + tail_len];
+                // Phase A: loop-independent vertical/diagonal/spacer proposal (SIMD auto-vectorized).
+                for idx in 0..tail_len {
+                    let d = prev_diag[idx] + if cseq_tail[idx] == b { 0 } else { MISMATCH };
+                    let u = prev_up[idx] + GAP;
+                    cur_tail[idx] = d.min(u).min(x_cur);
                 }
-                cur[k] = val;
-                tb[row + k] = dir;
+                // Phase B: tropical +GAP forward ramp across L1-resident cur_tail.
+                for v in cur_tail.iter_mut() {
+                    let l = prev_cur + GAP;
+                    if l < *v {
+                        *v = l;
+                    }
+                    prev_cur = *v;
+                }
             }
         }
-        // Deletions through the boundary nodes (and switches between them),
-        // then once more around each cycle of a changed node.
         changed.iter_mut().for_each(|x| *x = false);
         for (ci, c) in cycles.iter().enumerate() {
             let l = cur[last(ci)] + GAP;
             if l < cur[c.group] {
                 cur[c.group] = l;
-                tb[row + c.group] = FROM_LEFT;
-                zsrc[zrow + c.group] = ci as u16;
                 changed[c.group] = true;
             }
         }
         if changed.iter().any(|&x| x) {
             if groups > 1 {
-                relax(&mut cur, &mut tb, &mut zsrc, &mut snapshot, &mut changed);
+                snapshot.copy_from_slice(&cur[..groups]);
+                for g in 0..groups {
+                    for h in 0..groups {
+                        if h != g && snapshot[h] + costs.group_switch < cur[g] {
+                            cur[g] = snapshot[h] + costs.group_switch;
+                            changed[g] = true;
+                        }
+                    }
+                }
             }
             for (ci, c) in cycles.iter().enumerate() {
                 if !changed[c.group] {
@@ -313,9 +316,8 @@ pub fn wrap_align_model(seq: &[u8], cycles: &[Cycle], costs: &Costs) -> Option<W
                     let l = cur[pred] + GAP;
                     if l < cur[k] {
                         cur[k] = l;
-                        tb[row + k] = FROM_LEFT;
                     } else if j > 1 {
-                        break; // the chain from the boundary node stopped improving
+                        break;
                     }
                 }
             }
@@ -334,10 +336,16 @@ pub fn wrap_align_model(seq: &[u8], cycles: &[Cycle], costs: &Costs) -> Option<W
     let end_in_spacer = x_prev < vend;
     let total_cost = vend.min(x_prev) as u64;
 
+    // Reusable L2-resident 256-row traceback strip (<= ~1.5 MB instead of 340 MB);
+    // spacer stretches are walked via `x_from` without recomputing any strip.
+    let mut strip_tb = vec![FROM_SPACER; (TB_STRIP + 1) * s_total];
+    let mut strip_zsrc = vec![0u16; (TB_STRIP + 1) * groups];
+    let mut loaded_strip = usize::MAX;
+    let mut sp_prev = vec![0u32; s_total];
+    let mut sp_cur = vec![inf; s_total];
+
     let mut cuts: Vec<(usize, usize)> = Vec::new();
     let mut turns: Vec<Turn> = Vec::new();
-    // The turn whose end (a cut) was found last, going backwards: (end, cycle,
-    // edits since that cut).
     let mut open_turn: Option<(usize, usize)> = None;
     let mut turn_edits: u32 = 0;
     let mut i = n;
@@ -361,7 +369,115 @@ pub fn wrap_align_model(seq: &[u8], cycles: &[Cycle], costs: &Costs) -> Option<W
             }
             continue;
         }
-        let dir = tb[i * s_total + k];
+        let s_idx = (i - 1) / TB_STRIP;
+        if loaded_strip != s_idx {
+            let s_start = s_idx * TB_STRIP;
+            let s_end = (s_start + TB_STRIP).min(n);
+            sp_prev.copy_from_slice(&checkpoints[s_idx].0);
+            let mut sx_prev = checkpoints[s_idx].1;
+            for r_abs in (s_start + 1)..=s_end {
+                let r_loc = r_abs - s_start;
+                let b = seq[r_abs - 1];
+                let vbest = sp_prev.iter().copied().min().unwrap_or(0);
+                let stay = sx_prev + costs.spacer_base;
+                let open = vbest + costs.spacer_open + costs.spacer_base;
+                let sx_cur = stay.min(open);
+                let row = r_loc * s_total;
+                let zrow = r_loc * groups;
+                for g in 0..groups {
+                    let mut best = (sp_prev[g] + GAP, FROM_UP, 0u16);
+                    for (ci, c) in cycles.iter().enumerate() {
+                        if c.group != g {
+                            continue;
+                        }
+                        let d = sp_prev[last(ci)] + cost(b, c.seq[c.seq.len() - 1]);
+                        if d < best.0 || (d == best.0 && best.1 != FROM_DIAG) {
+                            best = (d, FROM_DIAG, ci as u16);
+                        }
+                    }
+                    if sx_cur < best.0 {
+                        best = (sx_cur, FROM_SPACER, 0);
+                    }
+                    sp_cur[g] = best.0;
+                    strip_tb[row + g] = best.1;
+                    strip_zsrc[zrow + g] = best.2;
+                }
+                let relax = |cur: &mut [u32], tb: &mut [u8], zsrc: &mut [u16], snapshot: &mut [u32], changed: &mut [bool]| {
+                    snapshot.copy_from_slice(&cur[..groups]);
+                    for g in 0..groups {
+                        for h in 0..groups {
+                            if h != g && snapshot[h] + costs.group_switch < cur[g] {
+                                cur[g] = snapshot[h] + costs.group_switch;
+                                tb[row + g] = FROM_SWITCH;
+                                zsrc[zrow + g] = h as u16;
+                                changed[g] = true;
+                            }
+                        }
+                    }
+                };
+                if groups > 1 {
+                    relax(&mut sp_cur, &mut strip_tb, &mut strip_zsrc, &mut snapshot, &mut changed);
+                }
+                for (ci, c) in cycles.iter().enumerate() {
+                    for j in 1..c.seq.len() {
+                        let kk = base[ci] + j - 1;
+                        let pred = if j == 1 { c.group } else { kk - 1 };
+                        let d = sp_prev[pred] + cost(b, c.seq[j - 1]);
+                        let u = sp_prev[kk] + GAP;
+                        let (mut val, mut dir) = if d <= u && d <= sx_cur {
+                            (d, FROM_DIAG)
+                        } else if u <= sx_cur {
+                            (u, FROM_UP)
+                        } else {
+                            (sx_cur, FROM_SPACER)
+                        };
+                        let l = sp_cur[pred] + GAP;
+                        if l < val {
+                            val = l;
+                            dir = FROM_LEFT;
+                        }
+                        sp_cur[kk] = val;
+                        strip_tb[row + kk] = dir;
+                    }
+                }
+                changed.iter_mut().for_each(|x| *x = false);
+                for (ci, c) in cycles.iter().enumerate() {
+                    let l = sp_cur[last(ci)] + GAP;
+                    if l < sp_cur[c.group] {
+                        sp_cur[c.group] = l;
+                        strip_tb[row + c.group] = FROM_LEFT;
+                        strip_zsrc[zrow + c.group] = ci as u16;
+                        changed[c.group] = true;
+                    }
+                }
+                if changed.iter().any(|&x| x) {
+                    if groups > 1 {
+                        relax(&mut sp_cur, &mut strip_tb, &mut strip_zsrc, &mut snapshot, &mut changed);
+                    }
+                    for (ci, c) in cycles.iter().enumerate() {
+                        if !changed[c.group] {
+                            continue;
+                        }
+                        for j in 1..c.seq.len() {
+                            let kk = base[ci] + j - 1;
+                            let pred = if j == 1 { c.group } else { kk - 1 };
+                            let l = sp_cur[pred] + GAP;
+                            if l < sp_cur[kk] {
+                                sp_cur[kk] = l;
+                                strip_tb[row + kk] = FROM_LEFT;
+                            } else if j > 1 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                std::mem::swap(&mut sp_prev, &mut sp_cur);
+                sx_prev = sx_cur;
+            }
+            loaded_strip = s_idx;
+        }
+        let r_loc = i - s_idx * TB_STRIP;
+        let dir = strip_tb[r_loc * s_total + k];
         if dir == FROM_SPACER {
             segments_rev.push(Segment::Aligned { start: i, end: seg_end, edits });
             seg_end = i;
@@ -380,10 +496,10 @@ pub fn wrap_align_model(seq: &[u8], cycles: &[Cycle], costs: &Costs) -> Option<W
                     i -= 1;
                 }
                 FROM_SWITCH => {
-                    k = zsrc[i * groups + k] as usize;
+                    k = strip_zsrc[r_loc * groups + k] as usize;
                 }
                 _ => {
-                    let ci = zsrc[i * groups + k] as usize;
+                    let ci = strip_zsrc[r_loc * groups + k] as usize;
                     let c = cycles[ci].seq;
                     cuts.push((i, ci));
                     if let Some((end, cyc)) = open_turn {

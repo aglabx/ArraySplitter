@@ -492,3 +492,53 @@ fn cli_micro_inversion_below_five_percent_cuts_both_strands_at_phase_zero() {
     assert_eq!(leaves.iter().filter(|r| r["source"] == "template").count(), 58);
     assert_eq!(leaves.iter().filter(|r| r["source"] == "template_rc").count(), 2);
 }
+
+#[test]
+fn cli_lpt_spool_natural_order_and_duplicate_id_fallback() {
+    let dir = workdir("cli_lpt_spool");
+    let mut rng = Rng(209);
+    let unit: Vec<u8> = (0..120).map(|_| rng.base()).collect();
+    let make_arr = |rng: &mut Rng, copies: usize| -> String {
+        let mut s = String::with_capacity(copies * 120);
+        for _ in 0..copies {
+            let mut m = unit.clone();
+            rng.mutate(&mut m, 4);
+            s.push_str(&String::from_utf8(m).unwrap());
+        }
+        s
+    };
+
+    // Out-of-order IDs of very different lengths (LPT runs chrW_big first, chr2 last,
+    // while output must be sorted chr1 -> chr2 -> chr10 -> chrW_big).
+    let fa_ord = dir.join("ord.fa");
+    let a10 = make_arr(&mut rng, 25);
+    let a2 = make_arr(&mut rng, 8);
+    let aw = make_arr(&mut rng, 90);
+    let a1 = make_arr(&mut rng, 15);
+    fs::write(
+        &fa_ord,
+        format!(">chr10\n{}\n>chr2\n{}\n>chrW_big\n{}\n>chr1\n{}\n", a10, a2, aw, a1),
+    )
+    .unwrap();
+
+    let p_ord = dir.join("out_ord");
+    let out = run(&["-i", fa_ord.to_str().unwrap(), "-o", p_ord.to_str().unwrap(), "-t", "3"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ids: Vec<String> = read_tsv(&p_ord.with_extension("summary.tsv"))
+        .into_iter()
+        .map(|r| r["array_id"].clone())
+        .collect();
+    assert_eq!(ids, vec!["chr1", "chr2", "chr10", "chrW_big"]);
+
+    // Numerically tied IDs (`chr01` vs `chr1`) trigger `needs_disk_sort` fallback cleanly.
+    let fa_dup = dir.join("dup.fa");
+    fs::write(&fa_dup, format!(">chr10\n{}\n>chr01\n{}\n>chr1\n{}\n", a10, a2, a1)).unwrap();
+    let p_dup = dir.join("out_dup");
+    let out2 = run(&["-i", fa_dup.to_str().unwrap(), "-o", p_dup.to_str().unwrap(), "-t", "2"]);
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    let ids2: Vec<String> = read_tsv(&p_dup.with_extension("summary.tsv"))
+        .into_iter()
+        .map(|r| r["array_id"].clone())
+        .collect();
+    assert_eq!(ids2, vec!["chr01", "chr1", "chr10"]);
+}

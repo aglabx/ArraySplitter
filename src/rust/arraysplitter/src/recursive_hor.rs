@@ -4,7 +4,7 @@
 //! Uses autocorrelation to detect periodicity within each HOR and recursively
 //! splits until reaching base monomers (no detectable periodicity).
 
-use crate::autocorrelation::{find_period, find_period_refined, random_expectation, autocorrelation};
+use crate::autocorrelation::{find_period, find_period_refined, random_expectation, autocorrelation, PackedAcgt};
 use crate::anchor_by_period::find_anchor_by_period_with_fallback;
 use crate::multiplet_split::split_multiplets;
 use crate::constellation;
@@ -145,34 +145,34 @@ fn compute_consensus(sequences: &[&str]) -> String {
     if sequences.is_empty() {
         return String::new();
     }
+    if sequences.len() == 1 && sequences[0].bytes().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+        return sequences[0].to_string();
+    }
 
     // Use median length as consensus length
     let mut lengths: Vec<usize> = sequences.iter().map(|s| s.len()).collect();
-    lengths.sort();
+    lengths.sort_unstable();
     let consensus_len = lengths[lengths.len() / 2];
 
-    let mut consensus = String::with_capacity(consensus_len);
-
-    for pos in 0..consensus_len {
-        let mut counts = [0u32; 4]; // A, C, G, T
-
-        for seq in sequences {
-            let bytes = seq.as_bytes();
-            if pos < bytes.len() {
-                match bytes[pos] {
-                    b'A' | b'a' => counts[0] += 1,
-                    b'C' | b'c' => counts[1] += 1,
-                    b'G' | b'g' => counts[2] += 1,
-                    b'T' | b't' => counts[3] += 1,
-                    _ => {},
-                }
+    // Accumulate column counts sequentially per sequence for L1 cache locality.
+    let mut col_counts = vec![[0u32; 4]; consensus_len];
+    for seq in sequences {
+        let bytes = seq.as_bytes();
+        let lim = bytes.len().min(consensus_len);
+        for pos in 0..lim {
+            match bytes[pos] {
+                b'A' | b'a' => col_counts[pos][0] += 1,
+                b'C' | b'c' => col_counts[pos][1] += 1,
+                b'G' | b'g' => col_counts[pos][2] += 1,
+                b'T' | b't' => col_counts[pos][3] += 1,
+                _ => {}
             }
         }
+    }
 
-        let (best_idx, _) = counts.iter().enumerate()
-            .max_by_key(|(_, &c)| c)
-            .unwrap();
-
+    let mut consensus = String::with_capacity(consensus_len);
+    for counts in &col_counts {
+        let (best_idx, _) = counts.iter().enumerate().max_by_key(|(_, &c)| c).unwrap();
         let base = match best_idx {
             0 => 'A', 1 => 'C', 2 => 'G', 3 => 'T', _ => 'N',
         };
@@ -191,30 +191,30 @@ pub fn compute_consensus_full(sequences: &[&str]) -> (String, String, String) {
 
     // Use median length as consensus length
     let mut lengths: Vec<usize> = sequences.iter().map(|s| s.len()).collect();
-    lengths.sort();
+    lengths.sort_unstable();
     let consensus_len = lengths[lengths.len() / 2];
+
+    let mut col_counts = vec![[0u32; 4]; consensus_len];
+    for seq in sequences {
+        let bytes = seq.as_bytes();
+        let lim = bytes.len().min(consensus_len);
+        for pos in 0..lim {
+            match bytes[pos] {
+                b'A' | b'a' => col_counts[pos][0] += 1,
+                b'C' | b'c' => col_counts[pos][1] += 1,
+                b'G' | b'g' => col_counts[pos][2] += 1,
+                b'T' | b't' => col_counts[pos][3] += 1,
+                _ => {}
+            }
+        }
+    }
 
     let mut consensus = String::with_capacity(consensus_len);
     let mut iupac = String::with_capacity(consensus_len);
     let mut quality = String::with_capacity(consensus_len);
 
-    for pos in 0..consensus_len {
-        let mut counts = [0u32; 4]; // A, C, G, T
-        let mut total = 0u32;
-
-        for seq in sequences {
-            let bytes = seq.as_bytes();
-            if pos < bytes.len() {
-                match bytes[pos] {
-                    b'A' | b'a' => { counts[0] += 1; total += 1; },
-                    b'C' | b'c' => { counts[1] += 1; total += 1; },
-                    b'G' | b'g' => { counts[2] += 1; total += 1; },
-                    b'T' | b't' => { counts[3] += 1; total += 1; },
-                    _ => {},
-                }
-            }
-        }
-
+    for counts in &col_counts {
+        let total = counts[0] + counts[1] + counts[2] + counts[3];
         if total == 0 {
             consensus.push('N');
             iupac.push('N');
@@ -240,24 +240,27 @@ pub fn compute_consensus_full(sequences: &[&str]) -> (String, String, String) {
         quality.push((b'0' + digit) as char);
 
         // IUPAC: bases with frequency >= 20%
-        let threshold = (total as f64 * 0.2) as u32;
-        let present: Vec<usize> = (0..4)
-            .filter(|&i| counts[i] >= threshold.max(1))
-            .collect();
+        let threshold = ((total as f64 * 0.2) as u32).max(1);
+        let p0 = counts[0] >= threshold;
+        let p1 = counts[1] >= threshold;
+        let p2 = counts[2] >= threshold;
+        let p3 = counts[3] >= threshold;
 
-        let iupac_char = match present.as_slice() {
-            [0] => 'A', [1] => 'C', [2] => 'G', [3] => 'T',
-            [0, 2] => 'R', // A+G purine
-            [1, 3] => 'Y', // C+T pyrimidine
-            [1, 2] => 'S', // G+C strong
-            [0, 3] => 'W', // A+T weak
-            [2, 3] => 'K', // G+T keto
-            [0, 1] => 'M', // A+C amino
-            [1, 2, 3] => 'B', // not A
-            [0, 2, 3] => 'D', // not C
-            [0, 1, 3] => 'H', // not G
-            [0, 1, 2] => 'V', // not T
-            [0, 1, 2, 3] => 'N',
+        let iupac_char = match (p0, p1, p2, p3) {
+            (true, false, false, false) => 'A',
+            (false, true, false, false) => 'C',
+            (false, false, true, false) => 'G',
+            (false, false, false, true) => 'T',
+            (true, false, true, false) => 'R',
+            (false, true, false, true) => 'Y',
+            (false, true, true, false) => 'S',
+            (true, false, false, true) => 'W',
+            (false, false, true, true) => 'K',
+            (true, true, false, false) => 'M',
+            (false, true, true, true) => 'B',
+            (true, false, true, true) => 'D',
+            (true, true, false, true) => 'H',
+            (true, true, true, false) => 'V',
             _ => 'N',
         };
         iupac.push(iupac_char);
@@ -270,38 +273,62 @@ pub fn compute_consensus_full(sequences: &[&str]) -> (String, String, String) {
 /// Groups monomers by parent HOR, computes template (consensus), and calculates
 /// ed_tmpl, ed_prev, ed_next, ed_per_bp, and cv for each monomer
 pub fn compute_submonomer_metrics(base_monomers: &mut Vec<BaseMonomer>) {
+    compute_submonomer_metrics_with_adj(base_monomers, None);
+}
+
+fn compute_submonomer_metrics_with_adj(
+    base_monomers: &mut Vec<BaseMonomer>,
+    precomputed_adj_eds: Option<&[Option<usize>]>,
+) {
     if base_monomers.is_empty() {
         return;
     }
 
-    // Group monomers by hor_idx
-    let mut groups: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    // Group monomers by hor_idx using FxHashMap; handle singleton groups in O(1)
+    // without allocating consensus strings or running self-Levenshtein.
+    let mut groups: rustc_hash::FxHashMap<usize, Vec<usize>> = rustc_hash::FxHashMap::default();
     for (i, mono) in base_monomers.iter().enumerate() {
         groups.entry(mono.hor_idx).or_default().push(i);
     }
 
-    // Process each group
     for (_hor_idx, indices) in &groups {
         if indices.is_empty() {
             continue;
         }
+        if indices.len() == 1 {
+            let idx = indices[0];
+            let seq = &base_monomers[idx].sequence;
+            let len = seq.len();
+            if len > MAX_ED_LEN {
+                base_monomers[idx].ed_tmpl = None;
+                base_monomers[idx].ed_per_bp = 0.0;
+            } else if seq.bytes().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+                base_monomers[idx].ed_tmpl = Some(0);
+                base_monomers[idx].ed_per_bp = 0.0;
+            } else {
+                let tmpl = compute_consensus(&[seq.as_str()]);
+                if let Some(ed) = edit_distance(&tmpl, seq) {
+                    base_monomers[idx].ed_tmpl = Some(ed);
+                    base_monomers[idx].ed_per_bp = if len > 0 { ed as f64 / len as f64 } else { 0.0 };
+                } else {
+                    base_monomers[idx].ed_tmpl = None;
+                    base_monomers[idx].ed_per_bp = 0.0;
+                }
+            }
+            base_monomers[idx].cv = 0.0;
+            continue;
+        }
 
-        // Build template (consensus) for this group
         let sequences: Vec<&str> = indices.iter()
             .map(|&i| base_monomers[i].sequence.as_str())
             .collect();
         let template = compute_consensus(&sequences);
 
-        // Compute lengths for CV calculation
         let lengths: Vec<f64> = indices.iter()
             .map(|&i| base_monomers[i].sequence.len() as f64)
             .collect();
-        let mean_len = if !lengths.is_empty() {
-            lengths.iter().sum::<f64>() / lengths.len() as f64
-        } else {
-            0.0
-        };
-        let cv = if lengths.len() > 1 && mean_len > 0.0 {
+        let mean_len = lengths.iter().sum::<f64>() / lengths.len() as f64;
+        let cv = if mean_len > 0.0 {
             let variance: f64 = lengths.iter()
                 .map(|&x| (x - mean_len).powi(2))
                 .sum::<f64>() / lengths.len() as f64;
@@ -310,7 +337,6 @@ pub fn compute_submonomer_metrics(base_monomers: &mut Vec<BaseMonomer>) {
             0.0
         };
 
-        // Compute ed_tmpl for each monomer in group
         for &idx in indices {
             let len = base_monomers[idx].sequence.len();
             if let Some(ed) = edit_distance(&template, &base_monomers[idx].sequence) {
@@ -324,9 +350,16 @@ pub fn compute_submonomer_metrics(base_monomers: &mut Vec<BaseMonomer>) {
         }
     }
 
-    // Compute ed_prev and ed_next between adjacent monomers (globally, not per
-    // group). ed_next[i] and ed_prev[i + 1] are the same pair: computed once.
     let n = base_monomers.len();
+    if let Some(adj) = precomputed_adj_eds {
+        if adj.len() + 1 == n {
+            for (i, &d) in adj.iter().enumerate() {
+                base_monomers[i].ed_next = d;
+                base_monomers[i + 1].ed_prev = d;
+            }
+            return;
+        }
+    }
     for i in 0..n.saturating_sub(1) {
         let d = edit_distance(&base_monomers[i].sequence, &base_monomers[i + 1].sequence);
         base_monomers[i].ed_next = d;
@@ -408,9 +441,19 @@ pub fn decompose_hors_to_base(
 /// Shared tail of every leaf builder: indices, edit-distance metrics, summary
 /// statistics, consensus and period classes.
 fn finalize_result(
+    all_base_monomers: Vec<BaseMonomer>,
+    intermediate_hors: Vec<IntermediateHor>,
+    max_depth: usize,
+) -> RecursiveResult {
+    finalize_result_with_adj(all_base_monomers, intermediate_hors, max_depth, None, None)
+}
+
+fn finalize_result_with_adj(
     mut all_base_monomers: Vec<BaseMonomer>,
     intermediate_hors: Vec<IntermediateHor>,
     max_depth: usize,
+    precomputed_adj_eds: Option<&[Option<usize>]>,
+    precomputed_consensus: Option<(String, String, String)>,
 ) -> RecursiveResult {
     // Assign global indices
     for (i, mono) in all_base_monomers.iter_mut().enumerate() {
@@ -418,7 +461,7 @@ fn finalize_result(
     }
 
     // Compute edit distance metrics
-    compute_submonomer_metrics(&mut all_base_monomers);
+    compute_submonomer_metrics_with_adj(&mut all_base_monomers, precomputed_adj_eds);
 
     // Compute summary statistics
     let n_expected = all_base_monomers.len();
@@ -450,10 +493,12 @@ fn finalize_result(
     };
 
     // Compute consensus for base monomers
-    let sequences: Vec<&str> = all_base_monomers.iter()
-        .map(|m| m.sequence.as_str())
-        .collect();
-    let (consensus_seq, iupac_str, quality_str) = if sequences.len() >= 2 {
+    let (consensus_seq, iupac_str, quality_str) = if let Some(c) = precomputed_consensus {
+        c
+    } else if all_base_monomers.len() >= 2 {
+        let sequences: Vec<&str> = all_base_monomers.iter()
+            .map(|m| m.sequence.as_str())
+            .collect();
         compute_consensus_full(&sequences)
     } else {
         (String::new(), String::new(), String::new())
@@ -483,7 +528,18 @@ fn finalize_result(
 /// direct child of the top-level piece `parent` (hors.tsv idx), so
 /// `deepest_hor_level` is 1 and `level` is 1.
 pub fn recursive_result_from_leaves(leaves: &[PhasedLeaf], period: usize) -> RecursiveResult {
-    let mut sub_idx_by_parent: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    recursive_result_from_leaves_with_adj(leaves, period, None, None)
+}
+
+/// As [`recursive_result_from_leaves`], reusing adjacent edit distances and
+/// consensus already computed on identical top-level monomer pieces.
+pub fn recursive_result_from_leaves_with_adj(
+    leaves: &[PhasedLeaf],
+    period: usize,
+    precomputed_adj_eds: Option<&[Option<usize>]>,
+    precomputed_consensus: Option<(String, String, String)>,
+) -> RecursiveResult {
+    let mut sub_idx_by_parent: rustc_hash::FxHashMap<usize, usize> = rustc_hash::FxHashMap::default();
     let base_monomers: Vec<BaseMonomer> = leaves
         .iter()
         .map(|leaf| {
@@ -509,7 +565,13 @@ pub fn recursive_result_from_leaves(leaves: &[PhasedLeaf], period: usize) -> Rec
             }
         })
         .collect();
-    let mut result = finalize_result(base_monomers, Vec::new(), if leaves.is_empty() { 0 } else { 1 });
+    let mut result = finalize_result_with_adj(
+        base_monomers,
+        Vec::new(),
+        if leaves.is_empty() { 0 } else { 1 },
+        precomputed_adj_eds,
+        precomputed_consensus,
+    );
     // Each leaf keeps the template length as its period (the lattice it was
     // cut on), but the array's monomer period is what the leaves measure: a
     // 117-bp indel-variant template cutting 113-bp monomers reports 113.
@@ -853,11 +915,21 @@ fn compute_max_autocorr(seq: &[u8], min_period: usize) -> f64 {
     let random_exp = random_expectation(seq);
     let mut max_ac = 0.0f64;
 
-    for d in min_period..=max_period.min(500) {
-        let ac = autocorrelation(seq, d);
-        let excess = ac - random_exp;
-        if excess > max_ac {
-            max_ac = excess;
+    if let Some(packed) = PackedAcgt::try_new(seq) {
+        for d in min_period..=max_period.min(500) {
+            let ac = packed.count_matches_at_lag(d) as f64 / (seq.len() - d) as f64;
+            let excess = ac - random_exp;
+            if excess > max_ac {
+                max_ac = excess;
+            }
+        }
+    } else {
+        for d in min_period..=max_period.min(500) {
+            let ac = autocorrelation(seq, d);
+            let excess = ac - random_exp;
+            if excess > max_ac {
+                max_ac = excess;
+            }
         }
     }
 

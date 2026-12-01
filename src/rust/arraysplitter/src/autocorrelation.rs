@@ -65,6 +65,9 @@ pub fn autocorrelation(seq: &[u8], d: usize) -> f64 {
 
     // Fast path: if the sequence has no ambiguous bases (the case for >99.9% of
     // satellite DNA), all positions are valid and matches are counted in 32-byte SIMD chunks.
+    if let Some(packed) = PackedAcgt::try_new(seq) {
+        return packed.count_matches_at_lag(d) as f64 / n as f64;
+    }
     if is_all_acgt(seq) {
         let matches = count_matches(s1, s2);
         return matches as f64 / n as f64;
@@ -195,6 +198,81 @@ fn generate_sample_positions(seq_len: usize, n_samples: usize) -> Vec<usize> {
     positions
 }
 
+/// Bit-packed 2-bit plane representation of an unambiguous ACGT sequence:
+/// 64 bases per `(hi[w], lo[w])` pair, allowing exact lag-`d` match counting
+/// at 64 bases per `(!(h1 ^ h2) & !(l1 ^ l2)).count_ones()` instruction.
+pub struct PackedAcgt {
+    len: usize,
+    hi: Vec<u64>,
+    lo: Vec<u64>,
+}
+
+impl PackedAcgt {
+    /// Pack `seq` if all bytes are unambiguous ACGT (case-insensitive via `(b >> 1) & 3`,
+    /// wait: notice `'a'` and `'A'` have identical `(b >> 1) & 3`, whereas `count_matches`
+    /// checks byte equality `a == b`; all normalised sequences are uppercase, so require
+    /// pure uppercase ACGT here to stay 100% identical to byte equality on mixed-case tests).
+    pub fn try_new(seq: &[u8]) -> Option<Self> {
+        if !seq.iter().all(|&b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+            return None;
+        }
+        let words = seq.len() / 64 + 2;
+        let mut hi = vec![0u64; words];
+        let mut lo = vec![0u64; words];
+        for (i, &b) in seq.iter().enumerate() {
+            let code = ((b >> 1) & 3) as u64;
+            let w = i >> 6;
+            let r = i & 63;
+            lo[w] |= (code & 1) << r;
+            hi[w] |= ((code >> 1) & 1) << r;
+        }
+        Some(Self { len: seq.len(), hi, lo })
+    }
+
+    #[inline]
+    pub fn count_matches_at_lag(&self, d: usize) -> usize {
+        if d == 0 || d >= self.len {
+            return 0;
+        }
+        let n = self.len - d;
+        let full_words = n >> 6;
+        let rem_bits = n & 63;
+        let w_off = d >> 6;
+        let b_off = d & 63;
+        let mut matches = 0usize;
+
+        if b_off == 0 {
+            for w in 0..full_words {
+                let eq = !(self.hi[w] ^ self.hi[w + w_off]) & !(self.lo[w] ^ self.lo[w + w_off]);
+                matches += eq.count_ones() as usize;
+            }
+            if rem_bits > 0 {
+                let w = full_words;
+                let mask = (1u64 << rem_bits) - 1;
+                let eq = !(self.hi[w] ^ self.hi[w + w_off]) & !(self.lo[w] ^ self.lo[w + w_off]);
+                matches += (eq & mask).count_ones() as usize;
+            }
+        } else {
+            let inv = 64 - b_off;
+            for w in 0..full_words {
+                let h2 = (self.hi[w + w_off] >> b_off) | (self.hi[w + w_off + 1] << inv);
+                let l2 = (self.lo[w + w_off] >> b_off) | (self.lo[w + w_off + 1] << inv);
+                let eq = !(self.hi[w] ^ h2) & !(self.lo[w] ^ l2);
+                matches += eq.count_ones() as usize;
+            }
+            if rem_bits > 0 {
+                let w = full_words;
+                let mask = (1u64 << rem_bits) - 1;
+                let h2 = (self.hi[w + w_off] >> b_off) | (self.hi[w + w_off + 1] << inv);
+                let l2 = (self.lo[w + w_off] >> b_off) | (self.lo[w + w_off + 1] << inv);
+                let eq = !(self.hi[w] ^ h2) & !(self.lo[w] ^ l2);
+                matches += (eq & mask).count_ones() as usize;
+            }
+        }
+        matches
+    }
+}
+
 /// Find the best period in a given range [min_d, max_d].
 /// Returns (period, autocorr_value, excess_over_random) or None if no periodicity detected.
 ///
@@ -222,24 +300,71 @@ pub fn find_period(seq: &[u8], min_d: usize, max_d: usize, excess_floor: f64) ->
     const SAMPLE_THRESHOLD: usize = 50_000;
     const N_SAMPLES: usize = 10_000;
 
-    let sample_positions = if seq.len() > SAMPLE_THRESHOLD {
-        Some(generate_sample_positions(seq.len(), N_SAMPLES))
-    } else {
-        None
-    };
-
     let mut best_period = 0;
     let mut best_autocorr = 0.0f64;
     let mut best_excess = 0.0f64;
 
-    for d in min_d..=effective_max {
-        let ac = autocorrelation_sampled(seq, d, sample_positions.as_deref(), all_acgt);
-        let excess = ac - random_exp;
-
-        if excess > best_excess {
-            best_excess = excess;
-            best_autocorr = ac;
-            best_period = d;
+    if seq.len() > SAMPLE_THRESHOLD {
+        let positions = generate_sample_positions(seq.len(), N_SAMPLES);
+        if all_acgt {
+            // Pre-extract sampled bases into a contiguous 10 KB L1-resident array
+            // and hoist the monotone `p + d < seq.len()` cutoff out of the inner loop.
+            let sample_bases: Vec<u8> = positions.iter().map(|&p| seq[p]).collect();
+            let mut valid_len = positions.len();
+            for d in min_d..=effective_max {
+                let limit = seq.len() - d;
+                while valid_len > 0 && positions[valid_len - 1] >= limit {
+                    valid_len -= 1;
+                }
+                if valid_len == 0 {
+                    continue;
+                }
+                let mut matches = 0usize;
+                for k in 0..valid_len {
+                    // Safety: positions[k] < seq.len() - d, so positions[k] + d < seq.len().
+                    if sample_bases[k] == unsafe { *seq.get_unchecked(positions[k] + d) } {
+                        matches += 1;
+                    }
+                }
+                let ac = matches as f64 / valid_len as f64;
+                let excess = ac - random_exp;
+                if excess > best_excess {
+                    best_excess = excess;
+                    best_autocorr = ac;
+                    best_period = d;
+                }
+            }
+        } else {
+            for d in min_d..=effective_max {
+                let ac = autocorrelation_sampled(seq, d, Some(&positions), false);
+                let excess = ac - random_exp;
+                if excess > best_excess {
+                    best_excess = excess;
+                    best_autocorr = ac;
+                    best_period = d;
+                }
+            }
+        }
+    } else if let Some(packed) = PackedAcgt::try_new(seq) {
+        for d in min_d..=effective_max {
+            let n = seq.len() - d;
+            let ac = packed.count_matches_at_lag(d) as f64 / n as f64;
+            let excess = ac - random_exp;
+            if excess > best_excess {
+                best_excess = excess;
+                best_autocorr = ac;
+                best_period = d;
+            }
+        }
+    } else {
+        for d in min_d..=effective_max {
+            let ac = autocorrelation_sampled(seq, d, None, all_acgt);
+            let excess = ac - random_exp;
+            if excess > best_excess {
+                best_excess = excess;
+                best_autocorr = ac;
+                best_period = d;
+            }
         }
     }
 
@@ -493,5 +618,27 @@ mod tests {
     fn test_autocorrelation_too_large_offset() {
         let seq = b"ACGT";
         assert_eq!(autocorrelation(seq, 10), 0.0);
+    }
+
+    #[test]
+    fn test_packed_acgt_matches_scalar_across_word_boundaries() {
+        let mut seed: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next_base = || -> u8 {
+            seed = seed.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+            b"ACGT"[((seed >> 62) & 3) as usize]
+        };
+        for len in [2usize, 63, 64, 65, 127, 128, 129, 300] {
+            let seq: Vec<u8> = (0..len).map(|_| next_base()).collect();
+            let packed = PackedAcgt::try_new(&seq).expect("pure uppercase ACGT must pack");
+            for d in [1usize, 2, 7, 63, 64, 65, 127, 128, 129, len - 1] {
+                if d >= len {
+                    continue;
+                }
+                let expected = (0..len - d).filter(|&i| seq[i] == seq[i + d]).count();
+                assert_eq!(packed.count_matches_at_lag(d), expected, "len={}, d={}", len, d);
+            }
+        }
+        assert!(PackedAcgt::try_new(b"ACGTacgt").is_none());
+        assert!(PackedAcgt::try_new(b"ACGTNACGT").is_none());
     }
 }
