@@ -25,13 +25,15 @@ plt.rcParams["font.family"] = "DejaVu Sans"
 plt.rcParams["axes.spines.top"] = False
 plt.rcParams["axes.spines.right"] = False
 
-# usage: plot_cat113_fields.py RUN_DIR TABLE5_TSV OUT_DIR
+# usage: plot_cat113_fields.py RUN_DIR TABLE5_TSV OUT_DIR [SYNC_TABLE5_TSV]
 #   RUN_DIR: the asplit_new lane of run_cat113.sh (cat7_d32k.*); TABLE5_TSV: table5.tsv written by the evaluator
-#   (panel D is drawn from it, so Figure 2D and Table 5 are the same numbers); OUT_DIR: figures.
+#   (panel D is drawn from it, so Figure 2D and Table 5 are the same numbers); OUT_DIR: figures;
+#   optional SYNC_TABLE5_TSV: table5.tsv of the default synchronised run (adds the synchronised bar to panel D).
 # Every number in a panel title is computed here from these files.
-if len(sys.argv) != 4:
-    sys.exit("usage: plot_cat113_fields.py RUN_DIR TABLE5_TSV OUT_DIR")
+if len(sys.argv) not in (4, 5):
+    sys.exit("usage: plot_cat113_fields.py RUN_DIR TABLE5_TSV OUT_DIR [SYNC_TABLE5_TSV]")
 RUN_DIR, TABLE5, OUT_DIR = sys.argv[1], sys.argv[2], sys.argv[3]
+SYNC_TABLE5 = sys.argv[4] if len(sys.argv) == 5 else None
 os.makedirs(OUT_DIR, exist_ok=True)
 
 BASE_COLORS = {
@@ -405,9 +407,18 @@ def make_paper_figure(monomers, pat_summary, mat_summary):
     # Panel D: Multi-Tool Benchmark Comparison across all 92 Fields (cat_pat1.0 + cat_mat1.0)
     ax_d = fig.add_subplot(gs[1, 1])
     t5 = {r["run"]: r for r in load_tsv(TABLE5)}
-    lanes = [("ArraySplitter\nconstellation (D = 32k)", "ArraySplitter_constellation_D32000"),
-             ("ArraySplitter v1.8.2\nsingle anchor (D = 32k)", "ArraySplitter_v182_single_anchor_D32000"),
-             ("FasTAN", "FasTAN"), ("centroAnno", "centroAnno")]
+    lanes = []
+    if SYNC_TABLE5 is not None:
+        t5_sync = {r["run"]: r for r in load_tsv(SYNC_TABLE5)}
+        for h in ("pat", "mat"):
+            t5[f"{h}_ArraySplitter_synchronised_D32000"] = t5_sync[f"{h}_ArraySplitter_constellation_D32000"]
+        lanes.append(("ArraySplitter\nsynchronised", "ArraySplitter_synchronised_D32000"))
+    lanes.extend([
+        ("ArraySplitter\nper-array", "ArraySplitter_constellation_D32000"),
+        ("ArraySplitter\nsingle-anchor", "ArraySplitter_v182_single_anchor_D32000"),
+        ("FasTAN", "FasTAN"),
+        ("centroAnno", "centroAnno"),
+    ])
     tools = [lab for lab, _ in lanes]
     def both(key, col):
         missing = [h for h in ("pat", "mat") if f"{h}_{key}" not in t5]
@@ -420,7 +431,7 @@ def make_paper_figure(monomers, pat_summary, mat_summary):
     both_counts = [both(k, "nested_ge300_over_108_116") for _, k in lanes]
 
     x = np.arange(len(tools))
-    w = 0.25
+    w = 0.24
     b1 = ax_d.bar(x - w, mono_counts, width=w, color="#1f77b4", label="108–116-bp unit reported")
     b2 = ax_d.bar(x, hor_counts, width=w, color="#ff7f0e", label="Period ≥ 300 bp reported")
     b3 = ax_d.bar(x + w, both_counts, width=w, color="#d62728", label="Both, nested (≥ 300 bp above a 108–116-bp unit)")
@@ -434,25 +445,25 @@ def make_paper_figure(monomers, pat_summary, mat_summary):
                 str(h),
                 ha="center",
                 va="bottom",
-                fontsize=8.2,
+                fontsize=8.0,
                 fontweight="bold",
             )
 
     ax_d.set_xticks(x)
-    ax_d.set_xticklabels(tools, fontsize=8.4)
-    ax_d.set_ylim(0, n_fields * 1.25)
+    ax_d.set_xticklabels(tools, fontsize=8.2)
+    ax_d.set_ylim(0, n_fields * 1.28)
     ax_d.set_ylabel(f"Fields (of {n_fields})", fontsize=9.8)
     ax_d.set_title(
-        f"D. All {n_fields} 113-bp fields (pat1.0 + mat1.0), as in Table 5",
+        f"D. All {n_fields} 113-bp fields (pat1.0 + mat1.0, D = 32,000), as in Table 5",
         fontsize=10.0,
         fontweight="bold",
     )
-    ax_d.legend(fontsize=8.2, frameon=True, loc="upper left")
+    ax_d.legend(fontsize=8.0, frameon=True, loc="upper right")
 
     out_png = os.path.join(OUT_DIR, "fig_cat113_heterogeneous_hor.png")
     out_pdf = os.path.join(OUT_DIR, "fig_cat113_heterogeneous_hor.pdf")
     fig.savefig(out_png, dpi=300)
-    fig.savefig(out_pdf)
+    fig.savefig(out_pdf, metadata={"CreationDate": None})
     plt.close(fig)
     print(f"Saved {out_png} and {out_pdf}")
 
